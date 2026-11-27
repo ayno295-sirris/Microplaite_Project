@@ -8,14 +8,20 @@
 
 App::App()
     : _neopixel(NEOPIXEL_COUNT, PIN_NEOPIXEL_DATA, NEO_GRBW + NEO_KHZ800),
+      _neopixelService(_state, _neopixel),
       _heater(PIN_HEATER_PWM),
-      _dispatcher(_state, _heater, _temperature, _pump, _neopixel),
+      _supervision(_state, _heater, _pump, _neopixelService),
+      _dispatcher(_state, _heater, _temperature, _pump, _neopixelService, _supervision),
       _serialCommands(_dispatcher)
 {
 }
 
 void App::begin()
 {
+    _heater.begin(); // GPIO OFF, all heating modes and manual timer reset first.
+    _neopixelService.begin();
+    _pump.begin();
+    _pump.stop(_state); // Bounded existing WJ/RJ sequence; readback qualifies STOP.
     Serial.begin(SERIAL_BAUD);
     if (THERMAL_TEST_MODE) {
         Serial.print("WARNING THERMAL_TEST_MODE MAX_TARGET ");
@@ -26,23 +32,25 @@ void App::begin()
         Serial.print(SAFETY_ERROR_TEMP_C, 2);
         Serial.println("C");
     }
-    beginNeoPixel();
-    _heater.begin();
-    _pump.begin();
     _temperature.begin();
     _safety.begin();
     _serialCommands.begin(Serial);
     updateState();
+    _supervision.begin(_state.temperatureAvailable);
 }
 
 void App::update()
 {
-    _serialCommands.update();
     _temperature.update();
     updateState();
     _safety.update(_state);
     _heater.update(_state.temperatureC, _state.temperatureValid, _state.safetyLevel);
     updateState();
+    _supervision.update(millis());
+    _neopixelService.update(millis());
+    _serialCommands.update();
+    updateState();
+    _supervision.update(millis());
     writeLogIfDue();
 }
 
@@ -56,14 +64,6 @@ void App::updateState()
     _state.heaterTargetC = _heater.targetC();
     _state.heaterOutputPercent = _heater.outputPercent();
     _state.uptimeMs = millis();
-}
-
-void App::beginNeoPixel()
-{
-    _neopixel.begin();
-    _neopixel.setBrightness((static_cast<uint16_t>(_state.neopixelBrightnessPercent) * 255U) / 100U);
-    _neopixel.fill(_neopixel.Color(255, 255, 255, 255));
-    _neopixel.show();
 }
 
 void App::writeLogIfDue()
