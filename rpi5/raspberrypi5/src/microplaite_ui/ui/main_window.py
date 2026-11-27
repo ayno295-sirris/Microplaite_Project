@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QCoreApplication, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import (
     QCamera,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
@@ -51,8 +52,20 @@ from microplaite_ui.config import (
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState, derive_system_status
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
-from microplaite_ui.services.storage import ensure_writable, resolve_storage_path, stamp, unique_path
+from microplaite_ui.services.recipe_runner import RecipeExecutionError, RecipeRunState
+from microplaite_ui.services.recipes import (
+    RecipeDefinition,
+    RecipeStore,
+    RecipeValidationError,
+)
+from microplaite_ui.services.storage import (
+    ensure_writable,
+    resolve_storage_path,
+    stamp,
+    unique_path,
+)
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
+from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
 
@@ -63,6 +76,62 @@ class ClickableCard(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mouseReleaseEvent(event)
+
+
+class MaintenanceTitleLabel(QLabel):
+    maintenance_requested = Signal()
+    HOLD_DURATION_MS = 3000
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        self._hold_source: str | None = None
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(self.HOLD_DURATION_MS)
+        self._hold_timer.timeout.connect(self.maintenance_requested.emit)
+
+    def event(self, event) -> bool:
+        event_type = event.type()
+        if event_type == QEvent.Type.TouchBegin:
+            self._start_hold("touch")
+        elif event_type == QEvent.Type.TouchUpdate:
+            points = event.points()
+            if not points or not self.rect().contains(
+                self.mapFromGlobal(points[0].globalPosition().toPoint())
+            ):
+                self._end_hold("touch")
+        elif event_type in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+            self._end_hold("touch")
+        else:
+            return super().event(event)
+        event.accept()
+        return True
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start_hold("mouse")
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._end_hold("mouse")
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._end_hold("mouse")
+        super().leaveEvent(event)
+
+    def _start_hold(self, source: str) -> None:
+        if self._hold_source is not None:
+            return
+        self._hold_source = source
+        self._hold_timer.start()
+
+    def _end_hold(self, source: str) -> None:
+        if self._hold_source != source:
+            return
+        self._hold_timer.stop()
+        self._hold_source = None
 
 
 class ZoomableCameraView(QLabel):
@@ -148,14 +217,23 @@ class MainWindow(QMainWindow):
     PAGE_PUMP = 3
     PAGE_TIMELAPSE = 4
     PAGE_CAMERA = 5
+    PAGE_RECIPES = 6
 
-    def __init__(self, controller: AppController, preferences_store: PreferencesStore | None = None) -> None:
+    def __init__(
+        self,
+        controller: AppController,
+        preferences_store: PreferencesStore | None = None,
+        recipe_store: RecipeStore | None = None,
+    ) -> None:
         super().__init__()
         self.controller = controller
         self._preferences_store = preferences_store or PreferencesStore()
+        self._recipe_store = recipe_store or RecipeStore()
+        self._selected_recipe: RecipeDefinition | None = None
         self._loading_preferences = False
         self._port_labels: list[QLabel] = []
         self._status_pills: list[QLabel] = []
+        self._reconnect_buttons: list[QPushButton] = []
         self._plot_curves: list[pg.PlotDataItem] = []
         self._target_lines: list[pg.InfiniteLine] = []
         self._logs_visible = False
@@ -181,6 +259,13 @@ class MainWindow(QMainWindow):
         self._last_video_path = ""
         self._camera_image_lock = threading.Lock()
         self._timelapse_notice = ""
+        self._maintenance_dialog: QDialog | None = None
+        self._close_cleanup_done = False
+        self._pump_slider_active = False
+        self._pump_slider_base_position = 0
+        self._pump_slider_base_target = 0.0
+        self._pump_slider_started_running = False
+        self._pump_slider_generation = 0
         self.timelapse_service = TimelapseService(
             capture_image=self._save_camera_image,
             neopixel_on=self.controller.timelapse_neopixel_on,
@@ -194,7 +279,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Microplaite Control")
         self.setFixedSize(SCREEN_WIDTH, SCREEN_HEIGHT)
         self.setStyleSheet(QSS)
-        self._refresh()
+        if getattr(self.controller.client, "requires_active_session", False):
+            self._render()
+        else:
+            self._refresh()
         if self.controller.state.connected:
             self.controller.start_live_updates()
         self._apply_preferences(self._preferences_store.load())
@@ -210,6 +298,7 @@ class MainWindow(QMainWindow):
         self.pump_page = self._build_pump_page()
         self.timelapse_page = self._build_timelapse_page()
         self.camera_page = self._build_camera_page()
+        self.recipes_page = self._build_recipes_page()
         for page in (
             self.home_page,
             self.temperature_page,
@@ -217,6 +306,7 @@ class MainWindow(QMainWindow):
             self.pump_page,
             self.timelapse_page,
             self.camera_page,
+            self.recipes_page,
         ):
             self.pages.addWidget(page)
         self.setCentralWidget(self.pages)
@@ -290,8 +380,10 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.home_setpoint)
         nudge = QHBoxLayout()
         nudge.setSpacing(10)
-        nudge.addWidget(self._setpoint_button("-", lambda: self._nudge_target(-0.1)))
-        nudge.addWidget(self._setpoint_button("+", lambda: self._nudge_target(0.1)))
+        self.home_target_minus_button = self._setpoint_button("-", lambda: self._nudge_target(-0.1))
+        self.home_target_plus_button = self._setpoint_button("+", lambda: self._nudge_target(0.1))
+        nudge.addWidget(self.home_target_minus_button)
+        nudge.addWidget(self.home_target_plus_button)
         nudge.addStretch()
         controls.addLayout(nudge)
         controls.addStretch()
@@ -427,11 +519,18 @@ class MainWindow(QMainWindow):
         actions.setSpacing(14)
         self.stop_button = self._button("STOP", "stopButtonCompact", 330, 52)
         self.clear_button = self._button("CLEAR ERROR", "secondaryButton", 260, 52)
-        self.logs_button = self._button("LOGS", "secondaryButton", 150, 52)
+        self.logs_button = self._button("START LOGGING", "secondaryButton", 180, 52)
+        self.recipes_button = self._button("RECIPES", "secondaryButton", 180, 52)
         self.stop_button.clicked.connect(self._stop)
         self.clear_button.clicked.connect(self._clear_error)
-        self.logs_button.clicked.connect(self._toggle_logs)
-        for button in (self.stop_button, self.clear_button, self.logs_button):
+        self.logs_button.clicked.connect(self._toggle_logging)
+        self.recipes_button.clicked.connect(self.show_recipes_page)
+        for button in (
+            self.stop_button,
+            self.clear_button,
+            self.logs_button,
+            self.recipes_button,
+        ):
             actions.addWidget(button)
         actions.addStretch()
         return actions
@@ -505,6 +604,58 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return root
 
+    def _build_recipes_page(self) -> QWidget:
+        root = QWidget()
+        form = Ui_RecipesPage()
+        form.setupUi(root)
+        self._recipes_form = form
+
+        self.recipe_combo = form.recipe_combo
+        self.recipe_name_label = form.recipe_name_label
+        self.recipe_step_label = form.recipe_step_label
+        self.recipe_progress_label = form.recipe_progress_label
+        self.recipe_state_label = form.recipe_state_label
+        self.recipe_error_label = form.recipe_error_label
+        self.recipe_start_button = form.recipe_start_button
+        self.recipe_stop_button = form.recipe_stop_button
+
+        form.recipes_back_button.clicked.connect(self.show_home_page)
+        form.recipes_reconnect_button.clicked.connect(self._reconnect)
+        form.recipes_global_stop_button.clicked.connect(self._stop)
+        self.recipe_start_button.clicked.connect(self._start_recipe)
+        self.recipe_stop_button.clicked.connect(self._stop_recipe)
+
+        self._port_labels.append(form.recipes_port_label)
+        self._status_pills.append(form.recipes_status_label)
+        self._reconnect_buttons.append(form.recipes_reconnect_button)
+
+        for path in self._recipe_store.list_files():
+            self.recipe_combo.addItem(path.name, path)
+        self.recipe_combo.currentIndexChanged.connect(self._select_recipe)
+        self._select_recipe(self.recipe_combo.currentIndex())
+        return root
+
+    def _select_recipe(self, index: int) -> None:
+        self._selected_recipe = None
+        if index < 0:
+            self.recipe_name_label.setText("-")
+            self.recipe_state_label.setText("Stopped")
+            self.recipe_error_label.clear()
+            return
+        path = self.recipe_combo.itemData(index)
+        try:
+            recipe = self._recipe_store.load(Path(path))
+        except (OSError, RecipeValidationError) as exc:
+            self.recipe_name_label.setText("-")
+            self.recipe_state_label.setText("Error")
+            self.recipe_error_label.setText(str(exc))
+            self.recipe_start_button.setEnabled(False)
+            return
+        self._selected_recipe = recipe
+        self.recipe_name_label.setText(recipe.name)
+        self.recipe_state_label.setText("Stopped")
+        self.recipe_error_label.clear()
+
     def _build_thermal_page(self) -> QWidget:
         root, layout = self._page_root()
         layout.addWidget(self._detail_header("Thermal control"))
@@ -537,8 +688,10 @@ class MainWindow(QMainWindow):
         setpoint_box.addWidget(self._caption("Setpoint"))
         setpoint_box.addWidget(self.thermal_setpoint_value)
         buttons = QHBoxLayout()
-        buttons.addWidget(self._small_button("-", lambda: self._nudge_target(-0.1)))
-        buttons.addWidget(self._small_button("+", lambda: self._nudge_target(0.1)))
+        self.thermal_target_minus_button = self._small_button("-", lambda: self._nudge_target(-0.1))
+        self.thermal_target_plus_button = self._small_button("+", lambda: self._nudge_target(0.1))
+        buttons.addWidget(self.thermal_target_minus_button)
+        buttons.addWidget(self.thermal_target_plus_button)
         buttons.addStretch()
         setpoint_box.addLayout(buttons)
         top.addWidget(setpoint_card)
@@ -628,80 +781,89 @@ class MainWindow(QMainWindow):
         root, layout = self._page_root()
         layout.addWidget(self._detail_header("Peristaltic pump"))
 
-        body = QHBoxLayout()
-        body.setSpacing(20)
-        main = self._plain_card("card", width=700, height=430)
-        box = QVBoxLayout(main)
-        box.setContentsMargins(24, 22, 24, 20)
-        box.addWidget(self._caption_large("Pump control"))
+        self.pump_control_card = self._plain_card("card", width=1180, height=490)
+        box = QVBoxLayout(self.pump_control_card)
+        box.setContentsMargins(30, 20, 30, 22)
+        box.setSpacing(10)
+
         status = QHBoxLayout()
+        status.addWidget(self._caption_large("Pump control"))
+        status.addSpacing(18)
         self.pump_dot = self._status_dot()
         self.pump_status = self._small_text("Stopped")
         status.addWidget(self.pump_dot)
         status.addWidget(self.pump_status)
         status.addStretch()
+        status.addWidget(self._small_text("Reported speed"))
         box.addLayout(status)
+
+        values = QHBoxLayout()
+        values.setSpacing(18)
+        target_box = QVBoxLayout()
+        target_box.setSpacing(0)
+        target_box.addWidget(self._small_text("SIGNED RPM SETPOINT"))
+        self.pump_target_rpm = QLabel("+50.0 RPM")
+        self.pump_target_rpm.setObjectName("hugeValue")
+        target_box.addWidget(self.pump_target_rpm)
+        values.addLayout(target_box, 1)
         self.pump_actual_rpm = QLabel("0 RPM")
-        self.pump_actual_rpm.setObjectName("hugeValue")
-        box.addWidget(self.pump_actual_rpm)
-        speed_row = QHBoxLayout()
-        speed_row.addWidget(self._caption_large("Rotation speed setpoint"))
-        speed_row.addStretch()
-        self.pump_target_rpm = QLabel("50 RPM")
-        self.pump_target_rpm.setObjectName("mediumValue")
-        speed_row.addWidget(self.pump_target_rpm)
-        box.addLayout(speed_row)
+        self.pump_target_rpm.setObjectName("hugeValue")
+        self.pump_actual_rpm.setObjectName("mediumValue")
+        self.pump_actual_rpm.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        values.addWidget(self.pump_actual_rpm)
+        box.addLayout(values)
+
         self.pump_slider = QSlider(Qt.Horizontal)
         self.pump_slider.setObjectName("rpmSlider")
-        self.pump_slider.setRange(0, 100)
+        self.pump_slider.setRange(-100, 100)
         self.pump_slider.setValue(50)
-        self.pump_slider.valueChanged.connect(self._set_pump_target_rpm)
+        self.pump_slider.setMinimumHeight(52)
+        self.pump_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.pump_slider.sliderPressed.connect(self._begin_pump_slider_gesture)
+        self.pump_slider.valueChanged.connect(self._pump_slider_value_changed)
+        self.pump_slider.sliderReleased.connect(self._end_pump_slider_gesture)
         box.addWidget(self.pump_slider)
 
-        rpm_control = QHBoxLayout()
-        rpm_control.setSpacing(12)
-        self.pump_minus_button = self._button("-", "rpmStepButton", 98, 74)
-        self.pump_plus_button = self._button("+", "rpmStepButton", 98, 74)
+        actions = QHBoxLayout()
+        actions.setSpacing(14)
+        self.pump_minus_button = self._button("-", "rpmStepButton", 104, 74)
+        self.pump_plus_button = self._button("+", "rpmStepButton", 104, 74)
         self.pump_spin = QDoubleSpinBox()
         self.pump_spin.setObjectName("rpmSpinBox")
-        self.pump_spin.setRange(0.0, 100.0)
+        self.pump_spin.setFixedSize(230, 74)
+        self.pump_spin.setRange(-100.0, 100.0)
         self.pump_spin.setDecimals(1)
         self.pump_spin.setSingleStep(0.1)
         self.pump_spin.setSuffix(" RPM")
         self.pump_spin.setValue(50.0)
         self.pump_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.pump_spin.valueChanged.connect(self._set_pump_target_rpm)
+        self.pump_spin.editingFinished.connect(self._commit_pump_spin)
         self.pump_minus_button.clicked.connect(lambda: self._nudge_pump_target(-1))
         self.pump_plus_button.clicked.connect(lambda: self._nudge_pump_target(1))
-        rpm_control.addWidget(self.pump_minus_button)
-        rpm_control.addWidget(self.pump_spin, 1)
-        rpm_control.addWidget(self.pump_plus_button)
-        box.addLayout(rpm_control)
-        controls = QHBoxLayout()
-        for text, name, handler in (
-            ("START PUMP", "primaryButton", self._start_pump),
-            ("STOP PUMP", "stopButtonSmall", self._stop_pump),
-            ("PRIME", "secondaryButton", self._prime_pump),
+        actions.addWidget(self.pump_minus_button)
+        actions.addWidget(self.pump_spin)
+        actions.addWidget(self.pump_plus_button)
+        actions.addSpacing(20)
+        for attribute, text, name, handler in (
+            ("pump_start_button", "START PUMP", "primaryButton", self._start_pump),
+            ("pump_stop_button", "STOP PUMP", "stopButtonSmall", self._stop_pump),
+            ("pump_prime_button", "PRIME", "secondaryButton", self._prime_pump),
         ):
-            button = self._button(text, name, 160, 58)
+            width = 210 if attribute != "pump_prime_button" else 160
+            button = self._button(text, name, width, 72)
             button.clicked.connect(handler)
-            controls.addWidget(button)
-        controls.addStretch()
-        box.addLayout(controls)
-        body.addWidget(main)
+            setattr(self, attribute, button)
+            actions.addWidget(button)
+        actions.addStretch()
+        box.addLayout(actions)
 
-        info = self._plain_card("card", width=386, height=430)
-        info_box = QVBoxLayout(info)
-        info_box.setContentsMargins(24, 24, 24, 24)
-        info_box.addWidget(self._caption_large("Live pump status"))
         self.pump_info = QLabel()
         self.pump_info.setObjectName("infoText")
         self.pump_info.setWordWrap(True)
-        info_box.addWidget(self.pump_info)
-        info_box.addStretch()
-        body.addWidget(info)
-        body.addStretch()
-        layout.addLayout(body)
+        self.pump_info.setMinimumHeight(70)
+        box.addWidget(self.pump_info)
+
+        layout.addWidget(self.pump_control_card, 0, Qt.AlignHCenter)
         layout.addStretch()
         return root
 
@@ -808,30 +970,29 @@ class MainWindow(QMainWindow):
         grid.addWidget(self._small_text("NeoPixel power"), 2, 0)
         grid.addLayout(brightness_control, 2, 1, 1, 2)
 
-        self.light_duration_spin = QDoubleSpinBox()
-        self.light_duration_spin.setObjectName("touchSpinBox")
-        self.light_duration_spin.setRange(0.0, 60.0)
-        self.light_duration_spin.setSingleStep(0.1)
-        self.light_duration_spin.setDecimals(1)
-        self.light_duration_spin.setSuffix(" s")
-        self.light_duration_spin.setValue(1.0)
-        self.light_duration_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.light_duration_spin.valueChanged.connect(self._timelapse_form_changed)
-        light_duration_control = QHBoxLayout()
-        light_duration_control.setSpacing(8)
-        self.light_duration_minus_button = self._button("-", "fieldStepButton", 56, 44)
-        self.light_duration_plus_button = self._button("+", "fieldStepButton", 56, 44)
-        self.light_duration_minus_button.clicked.connect(
-            lambda: self._nudge_numeric_field(self.light_duration_spin, -0.1)
+        self.light_stabilization_spin = QSpinBox()
+        self.light_stabilization_spin.setObjectName("touchSpinBox")
+        self.light_stabilization_spin.setRange(0, 60000)
+        self.light_stabilization_spin.setSingleStep(100)
+        self.light_stabilization_spin.setSuffix(" ms")
+        self.light_stabilization_spin.setValue(2500)
+        self.light_stabilization_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.light_stabilization_spin.valueChanged.connect(self._timelapse_form_changed)
+        light_stabilization_control = QHBoxLayout()
+        light_stabilization_control.setSpacing(8)
+        self.light_stabilization_minus_button = self._button("-", "fieldStepButton", 56, 44)
+        self.light_stabilization_plus_button = self._button("+", "fieldStepButton", 56, 44)
+        self.light_stabilization_minus_button.clicked.connect(
+            lambda: self._nudge_numeric_field(self.light_stabilization_spin, -100)
         )
-        self.light_duration_plus_button.clicked.connect(
-            lambda: self._nudge_numeric_field(self.light_duration_spin, 0.1)
+        self.light_stabilization_plus_button.clicked.connect(
+            lambda: self._nudge_numeric_field(self.light_stabilization_spin, 100)
         )
-        light_duration_control.addWidget(self.light_duration_minus_button)
-        light_duration_control.addWidget(self.light_duration_spin)
-        light_duration_control.addWidget(self.light_duration_plus_button)
-        grid.addWidget(self._small_text("Light duration"), 3, 0)
-        grid.addLayout(light_duration_control, 3, 1, 1, 2)
+        light_stabilization_control.addWidget(self.light_stabilization_minus_button)
+        light_stabilization_control.addWidget(self.light_stabilization_spin)
+        light_stabilization_control.addWidget(self.light_stabilization_plus_button)
+        grid.addWidget(self._small_text("LED stabilization before capture (ms)"), 3, 0)
+        grid.addLayout(light_stabilization_control, 3, 1, 1, 2)
 
         self.total_duration_spin = QSpinBox()
         self.total_duration_spin.setObjectName("touchSpinBox")
@@ -911,7 +1072,7 @@ class MainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(16)
 
-        self.test_photo_controls_card = self._plain_card("card", width=440, height=420)
+        self.test_photo_controls_card = self._plain_card("card", width=440, height=500)
         controls = QVBoxLayout(self.test_photo_controls_card)
         controls.setContentsMargins(22, 16, 22, 16)
         controls.setSpacing(8)
@@ -952,6 +1113,9 @@ class MainWindow(QMainWindow):
         neo_buttons.addWidget(self.test_neopixel_on_button)
         neo_buttons.addWidget(self.test_neopixel_off_button)
         controls.addLayout(neo_buttons)
+        self.test_keep_neopixel_on_check = QCheckBox("Keep NeoPixel On")
+        self.test_keep_neopixel_on_check.toggled.connect(self._set_neopixel_keep_on)
+        controls.addWidget(self.test_keep_neopixel_on_check)
 
         self.test_brightness_spin = QSpinBox()
         self.test_brightness_spin.setObjectName("touchSpinBox")
@@ -1050,6 +1214,26 @@ class MainWindow(QMainWindow):
         video_row.addWidget(self.camera_record_video_check)
         video_row.addWidget(self.camera_video_storage_combo)
         video_row.addWidget(self.camera_video_status, 1)
+        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 108, 46)
+        self.camera_neopixel_off_button = self._button(
+            "LED OFF",
+            "secondaryButton",
+            108,
+            46,
+        )
+        self.camera_neopixel_on_button.clicked.connect(
+            lambda: self._set_neopixel_enabled(True)
+        )
+        self.camera_neopixel_off_button.clicked.connect(
+            lambda: self._set_neopixel_enabled(False)
+        )
+        self.camera_keep_neopixel_on_check = QCheckBox("Keep NeoPixel On")
+        self.camera_keep_neopixel_on_check.toggled.connect(
+            self._set_neopixel_keep_on
+        )
+        video_row.addWidget(self.camera_neopixel_on_button)
+        video_row.addWidget(self.camera_neopixel_off_button)
+        video_row.addWidget(self.camera_keep_neopixel_on_check)
         layout.addLayout(video_row)
         self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
         self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
@@ -1066,20 +1250,118 @@ class MainWindow(QMainWindow):
 
     def _header(self, title: str) -> QHBoxLayout:
         row = QHBoxLayout()
-        title_label = QLabel(title)
+        title_label = MaintenanceTitleLabel(title)
         title_label.setObjectName("pageTitle")
+        title_label.maintenance_requested.connect(self._show_maintenance_dialog)
+        self.maintenance_title_label = title_label
         port = QLabel()
         port.setObjectName("portLabel")
         status = QLabel("DISCONNECTED")
         status.setObjectName("statusPillIdle")
         status.setFixedSize(150, 40)
+        reconnect = self._button("RECONNECT", "secondaryButton", 150, 44)
+        reconnect.clicked.connect(self._reconnect)
         self._port_labels.append(port)
         self._status_pills.append(status)
+        self._reconnect_buttons.append(reconnect)
+        if not hasattr(self, "reconnect_button"):
+            self.reconnect_button = reconnect
         row.addWidget(title_label)
         row.addStretch()
         row.addWidget(port)
+        row.addWidget(reconnect)
         row.addWidget(status)
         return row
+
+    def _show_maintenance_dialog(self) -> None:
+        if self._maintenance_dialog is not None:
+            self._maintenance_dialog.raise_()
+            self._maintenance_dialog.activateWindow()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Maintenance")
+        dialog.setModal(True)
+        dialog.setFixedSize(500, 330)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(42, 30, 42, 30)
+        layout.setSpacing(16)
+
+        title = QLabel("MAINTENANCE")
+        title.setObjectName("pageTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        display_text = "EXIT FULLSCREEN" if self.isFullScreen() else "ENTER FULLSCREEN"
+        self.maintenance_display_button = self._button(
+            display_text,
+            "secondaryButton",
+            360,
+            60,
+        )
+        self.maintenance_quit_button = self._button(
+            "QUIT APPLICATION",
+            "stopButtonSmall",
+            360,
+            60,
+        )
+        self.maintenance_cancel_button = self._button(
+            "CANCEL",
+            "secondaryButton",
+            360,
+            60,
+        )
+        self.maintenance_display_button.clicked.connect(self._toggle_window_mode)
+        self.maintenance_quit_button.clicked.connect(self._quit_application)
+        self.maintenance_cancel_button.clicked.connect(dialog.reject)
+
+        layout.addWidget(self.maintenance_display_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.maintenance_quit_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.maintenance_cancel_button, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self._maintenance_dialog = dialog
+        dialog.finished.connect(
+            lambda _result, current=dialog: self._maintenance_dialog_finished(current)
+        )
+        dialog.open()
+
+    def _maintenance_dialog_finished(self, dialog: QDialog) -> None:
+        if self._maintenance_dialog is dialog:
+            self._maintenance_dialog = None
+
+    def _toggle_window_mode(self) -> None:
+        dialog = self._maintenance_dialog
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+        if dialog is not None:
+            dialog.accept()
+
+    def _quit_application(self) -> None:
+        dialog = self._maintenance_dialog
+        if dialog is not None:
+            dialog.accept()
+        self.setEnabled(False)
+        self.timer.stop()
+        self._run_close_action(
+            "Recipe cancellation",
+            lambda: self.controller.cancel_recipe("Application closing"),
+        )
+        requires_session = bool(
+            getattr(self.controller.client, "requires_active_session", False)
+        )
+        session_ready = self.controller.state.session_state == "READY"
+        if self.controller.state.connected and (not requires_session or session_ready):
+            self._run_close_action("Global STOP", self.controller.stop)
+        self.close()
+
+    def _run_close_action(self, label: str, action) -> None:
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - closing must always continue
+            self.controller.logs.append(f"{label} failed during close: {exc}")
 
     def _detail_header(self, title: str) -> QWidget:
         bar = QWidget()
@@ -1097,14 +1379,18 @@ class MainWindow(QMainWindow):
         status = QLabel("DISCONNECTED")
         status.setObjectName("statusPillIdle")
         status.setFixedSize(150, 40)
+        reconnect = self._button("RECONNECT", "secondaryButton", 150, 54)
+        reconnect.clicked.connect(self._reconnect)
         stop = self._button("STOP", "stopButtonCompact", 158, 64)
         stop.clicked.connect(self._stop)
         self._port_labels.append(port)
         self._status_pills.append(status)
+        self._reconnect_buttons.append(reconnect)
         row.addWidget(back)
         row.addWidget(title_label)
         row.addStretch()
         row.addWidget(port)
+        row.addWidget(reconnect)
         row.addWidget(status)
         row.addWidget(stop)
         return bar
@@ -1458,11 +1744,11 @@ class MainWindow(QMainWindow):
             pass
 
     def _paint_camera_image(self) -> None:
+        self._render_dashboard_camera_preview()
         image = self._preview_image()
         if image.isNull():
             return
         previews = (
-            self.home_camera_preview,
             self.camera_preview,
             getattr(self, "timelapse_live_preview", None),
         )
@@ -1474,6 +1760,51 @@ class MainWindow(QMainWindow):
             scaled = self._camera_preview_pixmap(image, preview)
             preview.setText("")
             preview.setPixmap(scaled)
+
+    def _render_dashboard_camera_preview(self) -> None:
+        badge, message, image, tooltip = self._dashboard_camera_content()
+        self.home_camera_badge.setText(badge)
+        self.home_camera_badge.setToolTip(tooltip)
+        self.home_camera_preview.clear()
+        if image.isNull():
+            self.home_camera_preview.setText(message)
+            return
+        self.home_camera_preview.setPixmap(
+            self._camera_preview_pixmap(image, self.home_camera_preview)
+        )
+
+    def _dashboard_camera_content(self) -> tuple[str, str, QImage, str]:
+        snap = self.timelapse_service.snapshot()
+        with self._camera_image_lock:
+            if (
+                self._camera_mode == "live"
+                and snap.live_running
+                and not self._camera_image.isNull()
+            ):
+                return "Live", "", self._camera_image.copy(), ""
+            if self._camera_mode == "timelapse" and snap.running:
+                if not snap.last_file:
+                    return (
+                        "Time-lapse",
+                        "Waiting for first time-lapse image...",
+                        QImage(),
+                        "",
+                    )
+                if (
+                    self._last_picture_path == snap.last_file
+                    and not self._last_picture_image.isNull()
+                ):
+                    image = self._last_picture_image.copy()
+                else:
+                    image = QImage(snap.last_file)
+                if not image.isNull():
+                    return "Time-lapse", "", image, snap.last_file
+        return (
+            "No active preview",
+            "No active preview\nStart Live Preview or a Time-lapse to view images.",
+            QImage(),
+            "",
+        )
 
     def _camera_preview_pixmap(self, image: QImage, preview: QLabel) -> QPixmap:
         if preview is self.camera_preview and self._camera_zoom > self.CAMERA_ZOOM_MIN:
@@ -1695,12 +2026,15 @@ class MainWindow(QMainWindow):
 
     def _live_neopixel_on(self) -> None:
         brightness_widget = getattr(self, "test_brightness_spin", None)
-        if brightness_widget is not None:
-            self.controller.timelapse_neopixel_brightness(int(brightness_widget.value()))
-        self.controller.timelapse_neopixel_on()
+        brightness = (
+            int(brightness_widget.value())
+            if brightness_widget is not None
+            else self.controller.state.neopixel.brightness_percent
+        )
+        self.controller.start_live_neopixel(brightness)
 
     def _live_neopixel_off(self) -> None:
-        self.controller.timelapse_neopixel_off()
+        self.controller.set_neopixel_enabled(False)
 
     def show_home_page(self) -> None:
         self.pages.setCurrentIndex(self.PAGE_HOME)
@@ -1723,6 +2057,9 @@ class MainWindow(QMainWindow):
     def show_camera_page(self) -> None:
         self.pages.setCurrentIndex(self.PAGE_CAMERA)
 
+    def show_recipes_page(self) -> None:
+        self.pages.setCurrentIndex(self.PAGE_RECIPES)
+
     def _start_pid(self) -> None:
         self.controller.start_pid()
         if self.controller.state.connected:
@@ -1738,6 +2075,8 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _stop(self) -> None:
+        self.controller.cancel_pump_updates()
+        self.controller.cancel_recipe()
         self.timelapse_service.stop()
         self._stop_live_video()
         self.controller.timelapse_neopixel_off()
@@ -1752,14 +2091,33 @@ class MainWindow(QMainWindow):
         self.controller.refresh_status()
         self._render()
 
+    def _reconnect(self) -> None:
+        self.controller.reconnect()
+        self._render()
+
     def _poll_serial(self) -> None:
         self.controller.poll_serial()
         self._render()
 
-    def _toggle_logs(self) -> None:
-        self._logs_visible = not self._logs_visible
-        self.log_view.setVisible(self._logs_visible)
-        self.logs_button.setText("HIDE LOGS" if self._logs_visible else "LOGS")
+    def _toggle_logging(self) -> None:
+        if self.controller.logging_active:
+            self.controller.stop_logging()
+        else:
+            self.controller.start_logging()
+        self._render()
+
+    def _start_recipe(self) -> None:
+        if self._selected_recipe is None:
+            return
+        try:
+            self.controller.start_recipe(self._selected_recipe)
+        except RecipeExecutionError as exc:
+            self.recipe_state_label.setText("Error")
+            self.recipe_error_label.setText(str(exc))
+        self._render()
+
+    def _stop_recipe(self) -> None:
+        self.controller.stop_recipe()
         self._render()
 
     def _nudge_target(self, delta: float) -> None:
@@ -1780,14 +2138,20 @@ class MainWindow(QMainWindow):
             else:
                 self.controller.state.target_c = preferences.target_c
             self.controller.state.pump.target_rpm = preferences.pump_target_rpm
-            self.controller.state.neopixel.enabled = preferences.neopixel_enabled
-            self.controller.state.neopixel.brightness_percent = preferences.neopixel_brightness_percent
+            if not getattr(self.controller.client, "requires_active_session", False):
+                self.controller.state.neopixel.enabled = preferences.neopixel_enabled
+                self.controller.state.neopixel.brightness_percent = (
+                    preferences.neopixel_brightness_percent
+                )
             self._set_combo_data(self.storage_combo, preferences.timelapse_storage_mode)
             self._set_combo_data(self.interval_unit, 60 if preferences.timelapse_interval_unit == "minutes" else 1)
             self._set_widget_value(self.interval_spin, preferences.timelapse_interval_value)
             self._set_widget_value(self.timelapse_brightness_spin, preferences.timelapse_brightness_percent)
             self._set_widget_value(self.test_brightness_spin, preferences.timelapse_brightness_percent)
-            self._set_widget_value(self.light_duration_spin, preferences.timelapse_light_duration_s)
+            self._set_widget_value(
+                self.light_stabilization_spin,
+                preferences.timelapse_led_stabilization_ms,
+            )
             self._set_widget_value(self.total_duration_spin, preferences.timelapse_total_duration_min)
             blocked = self.infinite_check.blockSignals(True)
             self.infinite_check.setChecked(preferences.timelapse_infinite)
@@ -1809,7 +2173,7 @@ class MainWindow(QMainWindow):
             timelapse_interval_value=int(self.interval_spin.value()),
             timelapse_interval_unit=interval_unit,
             timelapse_brightness_percent=int(self.timelapse_brightness_spin.value()),
-            timelapse_light_duration_s=round(float(self.light_duration_spin.value()), 1),
+            timelapse_led_stabilization_ms=int(self.light_stabilization_spin.value()),
             timelapse_total_duration_min=int(self.total_duration_spin.value()),
             timelapse_infinite=self.infinite_check.isChecked(),
             live_record_video=self._video_recording_enabled(),
@@ -1881,6 +2245,10 @@ class MainWindow(QMainWindow):
         self._save_preferences()
         self._render()
 
+    def _set_neopixel_keep_on(self, keep_on: bool) -> None:
+        self.controller.set_neopixel_keep_on(bool(keep_on))
+        self._render()
+
     def _set_neopixel_brightness(self, percent: int) -> None:
         self.controller.set_neopixel_brightness(percent)
         self._save_preferences()
@@ -1914,7 +2282,7 @@ class MainWindow(QMainWindow):
             storage_mode=str(self.storage_combo.currentData()),
             interval_s=float(self.interval_spin.value() * interval_multiplier),
             brightness_percent=int(self.timelapse_brightness_spin.value()),
-            light_duration_s=float(self.light_duration_spin.value()),
+            light_duration_s=float(self.light_stabilization_spin.value()) / 1000.0,
             total_duration_s=float(self.total_duration_spin.value() * 60),
             infinite=self.infinite_check.isChecked(),
         )
@@ -2051,21 +2419,91 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _set_pump_target_rpm(self, rpm: float) -> None:
-        self.controller.set_pump_target_rpm(rpm)
+        try:
+            self.controller.set_pump_target_rpm(rpm)
+        except ValueError as exc:
+            message = f"Pump target rejected: {exc}"
+            self.controller.state.last_message = message
+            self.controller.logs.append(message)
         self._save_preferences()
         self._render()
 
+    def _queue_pump_target_rpm(
+        self,
+        rpm: float,
+        *,
+        allow_restart: bool,
+        activation_generation: int | None = None,
+    ) -> None:
+        try:
+            self.controller.request_pump_target_rpm(
+                rpm,
+                allow_restart=allow_restart,
+                activation_generation=activation_generation,
+            )
+        except ValueError as exc:
+            message = f"Pump target rejected: {exc}"
+            self.controller.state.last_message = message
+            self.controller.logs.append(message)
+        self._save_preferences()
+        self._render()
+
+    def _begin_pump_slider_gesture(self) -> None:
+        self._pump_slider_active = True
+        self._pump_slider_base_position = self.pump_slider.value()
+        self._pump_slider_base_target = float(self.controller.state.pump.target_rpm)
+        self._pump_slider_started_running = bool(self.controller.state.pump.running)
+        self._pump_slider_generation = self.controller.pump_activation_generation
+
+    def _pump_slider_value_changed(self, position: int) -> None:
+        if self._pump_slider_active:
+            rpm = self._pump_slider_base_target + (
+                position - self._pump_slider_base_position
+            )
+            generation = self._pump_slider_generation
+            allow_restart = self._pump_slider_started_running
+        else:
+            rpm = float(position)
+            generation = self.controller.pump_activation_generation
+            allow_restart = bool(self.controller.state.pump.running)
+        rpm = max(-100.0, min(100.0, rpm))
+        self._queue_pump_target_rpm(
+            rpm,
+            allow_restart=allow_restart,
+            activation_generation=generation,
+        )
+
+    def _end_pump_slider_gesture(self) -> None:
+        if not self._pump_slider_active:
+            return
+        self._pump_slider_value_changed(self.pump_slider.value())
+        self._pump_slider_active = False
+
+    def _commit_pump_spin(self) -> None:
+        self._queue_pump_target_rpm(
+            float(self.pump_spin.value()),
+            allow_restart=bool(self.controller.state.pump.running),
+            activation_generation=self.controller.pump_activation_generation,
+        )
+
     def _nudge_pump_target(self, direction: int) -> None:
         current = float(self.controller.state.pump.target_rpm)
-        fine_step = current < 10.0 or (direction < 0 and current <= 10.0)
+        fine_step = abs(current) < 10.0 or (
+            abs(current) <= 10.0 and current * direction < 0.0
+        )
         step = 0.1 if fine_step else 1.0
-        self._set_pump_target_rpm(current + (step * direction))
+        self._queue_pump_target_rpm(
+            current + (step * direction),
+            allow_restart=bool(self.controller.state.pump.running),
+            activation_generation=self.controller.pump_activation_generation,
+        )
 
     def _start_pump(self) -> None:
         self.controller.start_pump()
         self._render()
 
     def _stop_pump(self) -> None:
+        self._pump_slider_started_running = False
         self.controller.stop_pump()
         self._render()
 
@@ -2084,22 +2522,121 @@ class MainWindow(QMainWindow):
         self._render_timelapse()
         self._render_camera(state)
         self._render_plots(state)
+        self._render_recipe()
+        activation_allowed = self.controller.activation_allowed
+        recipe_running = self.controller.recipe_progress.state is RecipeRunState.RUNNING
+        manual_activation_allowed = activation_allowed and not recipe_running
         for button in (self.start_button, self.temperature_start_button):
-            button.setEnabled(status not in {"DISCONNECTED", "ERROR"})
+            button.setEnabled(manual_activation_allowed)
             button.setText("STOP PID" if state.mode == "PID" else "START")
+        for widget in (
+            self.home_target_minus_button,
+            self.home_target_plus_button,
+            self.temperature_target_minus_button,
+            self.temperature_target_plus_button,
+            self.thermal_target_minus_button,
+            self.thermal_target_plus_button,
+            self.pump_start_button,
+            self.pump_prime_button,
+            self.pump_slider,
+            self.pump_spin,
+            self.pump_minus_button,
+            self.pump_plus_button,
+        ):
+            widget.setEnabled(manual_activation_allowed)
+        self.stop_button.setEnabled(True)
+        self.pump_stop_button.setEnabled(True)
+        self.test_neopixel_on_button.setEnabled(manual_activation_allowed)
+        for widget in (
+            self.test_brightness_spin,
+            self.test_brightness_minus_button,
+            self.test_brightness_plus_button,
+        ):
+            widget.setEnabled(manual_activation_allowed)
+        self._render_neopixel_controls(manual_activation_allowed)
+        is_v2 = bool(getattr(self.controller.client, "requires_active_session", False))
+        reconnect_enabled = status in {"LOST", "DISCONNECTED"}
+        for button in self._reconnect_buttons:
+            button.setVisible(is_v2)
+            button.setEnabled(is_v2 and reconnect_enabled)
         self.log_view.setPlainText("\n".join(self.controller.logs))
         self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
 
+    def _render_neopixel_controls(self, manual_activation_allowed: bool) -> None:
+        state = self.controller.state.neopixel
+        timelapse_running = self.timelapse_service.snapshot().running
+        for button in (
+            self.test_neopixel_on_button,
+            self.camera_neopixel_on_button,
+        ):
+            button.setEnabled(manual_activation_allowed and not timelapse_running)
+        for button in (
+            self.test_neopixel_off_button,
+            self.camera_neopixel_off_button,
+        ):
+            button.setEnabled(not timelapse_running)
+
+        keep_on_available = state.auto_off_supported is True
+        keep_on_enabled = (
+            keep_on_available
+            and not timelapse_running
+            and (not state.enabled or manual_activation_allowed)
+        )
+        tooltip = (
+            "Keep the NeoPixel on beyond the firmware 120-second limit."
+            if keep_on_available
+            else "Requires ESP32 NeoPixel auto-off capability."
+        )
+        for checkbox in (
+            self.test_keep_neopixel_on_check,
+            self.camera_keep_neopixel_on_check,
+        ):
+            blocked = checkbox.blockSignals(True)
+            checkbox.setChecked(state.keep_on_requested)
+            checkbox.blockSignals(blocked)
+            checkbox.setEnabled(keep_on_enabled)
+            checkbox.setToolTip(tooltip)
+
+        status = "NeoPixel ON" if state.enabled else "NeoPixel OFF"
+        if state.enabled and state.brightness_percent == 0:
+            status += " · 0% (no visible light)"
+        elif state.enabled and state.keep_on_reported is True:
+            status += " · Keep On"
+        self.test_neopixel_status.setText(status)
+
+    def _render_recipe(self) -> None:
+        progress = self.controller.recipe_progress
+        if progress.recipe_name:
+            self.recipe_name_label.setText(progress.recipe_name)
+        self.recipe_step_label.setText(progress.current_step or "-")
+        self.recipe_progress_label.setText(
+            f"step {progress.step_number} / {progress.total_steps}"
+        )
+        if self._selected_recipe is not None or progress.recipe_name:
+            self.recipe_state_label.setText(progress.state.value)
+            self.recipe_error_label.setText(progress.error)
+        running = progress.state is RecipeRunState.RUNNING
+        self.recipe_combo.setEnabled(not running)
+        self.recipe_start_button.setEnabled(
+            self._selected_recipe is not None
+            and self.controller.activation_allowed
+            and not running
+        )
+        self.recipe_stop_button.setEnabled(running)
+
     def _render_header(self, state: AppState, status: str) -> None:
-        port_status = "connected" if state.connected else "disconnected"
+        port_status = state.comm_state or ("connected" if state.connected else "disconnected")
         for label in self._port_labels:
             label.setText(f"{state.port or '-'} {port_status}")
         for pill in self._status_pills:
             pill.setText(status)
             object_name = {
                 "RUNNING": "statusPillRunning",
+                "READY": "statusPillIdle",
                 "IDLE": "statusPillIdle",
                 "ERROR": "statusPillError",
+                "FAULT": "statusPillError",
+                "LOST": "statusPillDisconnected",
                 "DISCONNECTED": "statusPillDisconnected",
             }[status]
             self._set_object_name(pill, object_name)
@@ -2111,20 +2648,35 @@ class MainWindow(QMainWindow):
         self.home_heater_bar.setValue(round(state.heater_output_percent))
         self._set_dot(self.home_thermo_dot, bool(state.sensor_valid))
         self.home_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
-        self._set_dot(self.home_pump_dot, state.pump.running)
-        self.home_pump_status.setText("Running" if state.pump.running else "Stopped")
-        self.home_pump_rpm.setText(_rpm(state.pump.actual_rpm))
+        pump_status = _pump_status(state)
+        self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
+        self.home_pump_status.setText(pump_status)
+        self.home_pump_rpm.setText(
+            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "-- RPM"
+        )
+        if self.controller.logging_active:
+            path = self.controller.logging_path
+            logging_status = f"Logging ON {path.name if path else ''}".rstrip()
+            self.logs_button.setText("STOP LOGGING")
+        elif self.controller.logging_error:
+            logging_status = self.controller.logging_error
+            self.logs_button.setText("START LOGGING")
+        else:
+            logging_status = "Logging OFF"
+            self.logs_button.setText("START LOGGING")
         self.bottom_status.setText(
             "Thermocouple {thermo}  |  Pump {pump}  |  Sensor {sensor}  |  "
-            "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}".format(
+            "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}  |  {logging}".format(
                 thermo=_flag(state.sensor_valid, "OK", "Invalid"),
-                pump="running" if state.pump.running else "stopped",
+                pump=pump_status.lower(),
                 sensor=_flag(state.sensor_valid, "OK", "Invalid"),
                 fault=_flag(not state.fault if state.fault is not None else None, "OK", "Fault"),
                 gpio=_gpio(state.gpio14),
                 error=_error_text(state.last_error),
+                logging=logging_status,
             )
         )
+        self.logs_button.setToolTip(str(self.controller.logging_path or ""))
 
     def _render_temperature(self, state: AppState) -> None:
         self.temperature_temp_value.setText(_temp(state.temp_c))
@@ -2174,31 +2726,40 @@ class MainWindow(QMainWindow):
         self.pid_value_labels["error"].setText(_error_text(state.last_error))
 
     def _render_pump(self, state: AppState) -> None:
-        self._set_dot(self.pump_dot, state.pump.running)
-        self.pump_status.setText("Running" if state.pump.running else "Stopped")
-        self.pump_actual_rpm.setText(_rpm(state.pump.actual_rpm))
-        self.pump_target_rpm.setText(_rpm(state.pump.target_rpm))
+        pump_status = _pump_status(state)
+        self._set_dot(self.pump_dot, state.pump.readback is True and state.pump.running)
+        self.pump_status.setText(pump_status)
+        self.pump_actual_rpm.setText(
+            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "Unconfirmed"
+        )
+        self.pump_target_rpm.setText(_signed_rpm(state.pump.target_rpm))
         self.pump_slider.blockSignals(True)
         self.pump_spin.blockSignals(True)
-        self.pump_slider.setValue(round(state.pump.target_rpm))
+        if not self._pump_slider_active:
+            self.pump_slider.setValue(round(state.pump.target_rpm))
         self.pump_spin.setValue(state.pump.target_rpm)
         self.pump_slider.blockSignals(False)
         self.pump_spin.blockSignals(False)
         self.pump_info.setText(
-            "Status: {status}\n"
-            "Actual speed: {actual} RPM\n"
-            "Target speed: {target} RPM\n"
-            "Direction: {direction}\n"
-            "Full speed: {full_speed}\n"
-            "Readback: {readback}\n"
-            "Tubing: not configured\n"
-            "Flow rate: future calibration".format(
-                status="running" if state.pump.running else "stopped",
-                actual=_rpm_value(state.pump.actual_rpm),
-                target=_rpm_value(state.pump.target_rpm),
-                direction=state.pump.direction,
+            "Status: {status}  |  Sent: {sent}\n"
+            "Last valid speed: {actual}  |  Target: {target}\n"
+            "Requested direction: {requested_direction}  |  "
+            "Reported direction: {reported_direction}  |  Readback: {readback}\n"
+            "Transition: {transition}  |  Full speed: {full_speed}  |  Error: {error}".format(
+                status=pump_status.lower(),
+                actual=_number(state.pump.last_confirmed_rpm, 1, " RPM"),
+                sent=_number(state.pump.sent_target_rpm, 1, " RPM"),
+                target=_signed_rpm(state.pump.target_rpm),
+                requested_direction=_requested_pump_direction(state.pump.target_rpm),
+                reported_direction=_reported_pump_direction(state),
                 full_speed="yes" if state.pump.full_speed else "no",
                 readback=_flag(state.pump.readback, "OK", "No response"),
+                transition=(
+                    "reversing" if state.pump.direction_change_pending
+                    else "confirming" if state.pump.confirmation_pending
+                    else "suspended" if state.pump.confirmation_error else "ready"
+                ),
+                error=_error_text(state.last_error or state.pump.confirmation_error),
             )
         )
 
@@ -2243,9 +2804,9 @@ class MainWindow(QMainWindow):
             self.timelapse_brightness_spin,
             self.timelapse_brightness_minus_button,
             self.timelapse_brightness_plus_button,
-            self.light_duration_spin,
-            self.light_duration_minus_button,
-            self.light_duration_plus_button,
+            self.light_stabilization_spin,
+            self.light_stabilization_minus_button,
+            self.light_stabilization_plus_button,
             self.total_duration_spin,
             self.infinite_check,
         ):
@@ -2264,14 +2825,15 @@ class MainWindow(QMainWindow):
         self.test_capture_button.setEnabled(
             not live_active and not snap.running and not snap.capture_in_progress and self._camera_mode == "idle"
         )
+        activation_allowed = self.controller.activation_allowed
+        self.test_neopixel_on_button.setEnabled(not snap.running and activation_allowed)
+        self.test_neopixel_off_button.setEnabled(not snap.running)
         for widget in (
-            self.test_neopixel_on_button,
-            self.test_neopixel_off_button,
             self.test_brightness_spin,
             self.test_brightness_minus_button,
             self.test_brightness_plus_button,
         ):
-            widget.setEnabled(not snap.running)
+            widget.setEnabled(not snap.running and activation_allowed)
         for widget in (
             self.test_record_video_check,
             self.test_video_storage_combo,
@@ -2316,13 +2878,10 @@ class MainWindow(QMainWindow):
         with self._camera_image_lock:
             path = self._last_picture_path
         tooltip = path if text == "Last picture" and path else ""
-        for label in (
-            self.home_camera_badge,
-            self.timelapse_camera_badge,
-            self.camera_preview_badge,
-        ):
+        for label in (self.timelapse_camera_badge, self.camera_preview_badge):
             label.setText(text)
             label.setToolTip(tooltip)
+        self._render_dashboard_camera_preview()
 
     def _preview_badge_text(self) -> str:
         if self._video_recorder is not None:
@@ -2378,11 +2937,18 @@ class MainWindow(QMainWindow):
         widget.style().polish(widget)
 
     def closeEvent(self, event) -> None:
-        self._save_preferences()
-        self.timelapse_service.stop()
-        self._stop_live_video()
-        self.controller.timelapse_neopixel_off()
-        self.controller.shutdown()
+        if not self._close_cleanup_done:
+            self._close_cleanup_done = True
+            self.controller.cancel_pump_updates()
+            self.timer.stop()
+            for label, action in (
+                ("Preferences save", self._save_preferences),
+                ("Timelapse stop", self.timelapse_service.stop),
+                ("Live video stop", self._stop_live_video),
+                ("NeoPixel stop", self.controller.timelapse_neopixel_off),
+                ("Controller shutdown", self.controller.shutdown),
+            ):
+                self._run_close_action(label, action)
         super().closeEvent(event)
 
 
@@ -2396,6 +2962,37 @@ def _rpm_value(value: float) -> str:
 
 def _rpm(value: float) -> str:
     return f"{_rpm_value(value)} RPM"
+
+
+def _signed_rpm(value: float) -> str:
+    number = round(float(value), 1)
+    if number == 0.0:
+        return "0.0 RPM"
+    return f"{number:+.1f} RPM"
+
+
+def _requested_pump_direction(target_rpm: float) -> str:
+    if target_rpm > 0.0:
+        return "CW"
+    if target_rpm < 0.0:
+        return "CCW"
+    return "STOP"
+
+
+def _reported_pump_direction(state: AppState) -> str:
+    if state.pump.readback is True and state.pump.direction in {"CW", "CCW"}:
+        return state.pump.direction
+    return "Unconfirmed"
+
+
+def _pump_status(state: AppState) -> str:
+    if state.pump.confirmation_pending:
+        return "Confirming"
+    if state.pump.confirmation_error:
+        return "Unconfirmed"
+    if state.pump.readback is not True:
+        return "Unconfirmed"
+    return "Running" if state.pump.running else "Stopped"
 
 
 def _percent(value: float | None) -> str:

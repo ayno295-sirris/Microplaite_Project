@@ -1,21 +1,362 @@
+import json
 import os
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QLabel, QFrame, QPushButton
+from PySide6.QtCore import QEvent, QPointF, QSize, Qt
+from PySide6.QtGui import (
+    QEventPoint,
+    QImage,
+    QInputDevice,
+    QMouseEvent,
+    QPointingDevice,
+    QTouchEvent,
+)
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton
 
 from microplaite_ui.config import DEFAULT_TARGET_C, SCREEN_HEIGHT, SCREEN_WIDTH
 from microplaite_ui.core.controller import AppController
-from microplaite_ui.core.state import AppState, TEMP_HISTORY_MAXLEN, derive_system_status
+from microplaite_ui.core.state import (
+    TEMP_HISTORY_MAXLEN,
+    AppState,
+    derive_system_status,
+)
+from microplaite_ui.esp32.client import Esp32ClientError
 from microplaite_ui.esp32.fake_client import FakeEsp32Client
 from microplaite_ui.esp32.parser import ParsedMessage, parse_line
 from microplaite_ui.services import timelapse as timelapse_module
+from microplaite_ui.services.recipe_runner import RecipeRunState
+from microplaite_ui.services.recipes import (
+    RecipeAction,
+    RecipeDefinition,
+    RecipeStep,
+    RecipeStore,
+)
+from microplaite_ui.services.status_csv_logger import StatusCsvLogger
 from microplaite_ui.ui import main_window as main_window_module
 from microplaite_ui.ui.main_window import MainWindow
+
+
+def test_maintenance_title_short_click_does_nothing() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    _send_mouse_event(title, QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+    _send_mouse_event(title, QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
+    _process_events_for(app, 0.04)
+
+    assert emissions == []
+
+
+def test_maintenance_title_long_press_emits_once() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    _send_mouse_event(title, QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+    _process_events_for(app, 0.04)
+    _send_mouse_event(title, QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
+
+    assert emissions == [True]
+
+
+def test_maintenance_title_touch_long_press_emits_once() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.resize(300, 60)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchBegin,
+        QEventPoint.State.Pressed,
+        QPointF(20.0, 20.0),
+    )
+    _process_events_for(app, 0.04)
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchEnd,
+        QEventPoint.State.Released,
+        QPointF(20.0, 20.0),
+    )
+
+    assert emissions == [True]
+
+
+def test_maintenance_title_opts_in_to_touch_events() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+
+    assert title.testAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents) is True
+
+
+def test_maintenance_title_touch_short_tap_does_nothing() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.resize(300, 60)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchBegin,
+        QEventPoint.State.Pressed,
+        QPointF(20.0, 20.0),
+    )
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchEnd,
+        QEventPoint.State.Released,
+        QPointF(20.0, 20.0),
+    )
+    _process_events_for(app, 0.04)
+
+    assert emissions == []
+
+
+def test_maintenance_title_touch_leaving_area_cancels_hold() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.resize(300, 60)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchBegin,
+        QEventPoint.State.Pressed,
+        QPointF(20.0, 20.0),
+    )
+    _send_touch_event(
+        title,
+        QEvent.Type.TouchUpdate,
+        QEventPoint.State.Updated,
+        QPointF(320.0, 20.0),
+    )
+    _process_events_for(app, 0.04)
+
+    assert emissions == []
+
+
+def test_maintenance_title_touch_release_allows_another_long_press() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    title = main_window_module.MaintenanceTitleLabel("Microplaite Control")
+    title._hold_timer.setInterval(25)
+    title.resize(300, 60)
+    title.show()
+    emissions: list[bool] = []
+    title.maintenance_requested.connect(lambda: emissions.append(True))
+
+    for _ in range(2):
+        _send_touch_event(
+            title,
+            QEvent.Type.TouchBegin,
+            QEventPoint.State.Pressed,
+            QPointF(20.0, 20.0),
+        )
+        _process_events_for(app, 0.04)
+        _send_touch_event(
+            title,
+            QEvent.Type.TouchEnd,
+            QEventPoint.State.Released,
+            QPointF(20.0, 20.0),
+        )
+
+    assert emissions == [True, True]
+
+
+def test_main_title_long_press_opens_maintenance_dialog() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window.show()
+    window.maintenance_title_label._hold_timer.setInterval(25)
+
+    _send_mouse_event(
+        window.maintenance_title_label,
+        QEvent.Type.MouseButtonPress,
+        Qt.MouseButton.LeftButton,
+    )
+    _process_events_for(app, 0.04)
+    _send_mouse_event(
+        window.maintenance_title_label,
+        QEvent.Type.MouseButtonRelease,
+        Qt.MouseButton.NoButton,
+    )
+
+    assert window._maintenance_dialog is not None
+    assert window._maintenance_dialog.isVisible() is True
+    assert window._maintenance_dialog.windowTitle() == "Maintenance"
+    window._maintenance_dialog.reject()
+    window.close()
+
+
+def test_maintenance_display_button_toggles_fullscreen_and_windowed() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window.showFullScreen()
+    app.processEvents()
+
+    window._show_maintenance_dialog()
+    assert window.maintenance_display_button.text() == "EXIT FULLSCREEN"
+    window.maintenance_display_button.click()
+    app.processEvents()
+
+    assert window.isFullScreen() is False
+    assert window._maintenance_dialog is None
+
+    window._show_maintenance_dialog()
+    assert window.maintenance_display_button.text() == "ENTER FULLSCREEN"
+    window.maintenance_display_button.click()
+    app.processEvents()
+
+    assert window.isFullScreen() is True
+    assert window._maintenance_dialog is None
+    window.close()
+
+
+def test_maintenance_cancel_closes_only_dialog() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+
+    window._show_maintenance_dialog()
+    dialog = window._maintenance_dialog
+    window.maintenance_cancel_button.click()
+    app.processEvents()
+
+    assert dialog is not None
+    assert dialog.isVisible() is False
+    assert window.isVisible() is True
+    window.close()
+
+
+def test_maintenance_quit_ready_stops_recipe_hardware_logging_and_client(
+    tmp_path: Path,
+) -> None:
+    logger = StatusCsvLogger(tmp_path)
+    controller, client = ready_recipe_controller(status_logger=logger)
+    controller.start_logging()
+    controller.start_recipe(
+        RecipeDefinition(
+            name="Quit test",
+            steps=(RecipeStep(RecipeAction.WAIT, seconds=30.0),),
+            source=Path("quit-test.json"),
+        )
+    )
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path / "recipes"))
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+    client.commands.clear()
+
+    window._show_maintenance_dialog()
+    window.maintenance_quit_button.click()
+    app.processEvents()
+
+    assert controller.recipe_progress.state is RecipeRunState.STOPPED
+    assert controller.logging_active is False
+    assert client.commands.index("STOP") < client.commands.index("CLOSE")
+    assert window.isVisible() is False
+    assert window.timer.isActive() is False
+
+
+def test_maintenance_quit_lost_closes_despite_transport_errors(tmp_path: Path) -> None:
+    client = LostClosingClient()
+    controller = AppController(client, status_logger=StatusCsvLogger(tmp_path))
+    controller.state.connected = False
+    controller.state.session_state = "LOST"
+    controller.state.comm_state = "LOST"
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path / "recipes"))
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+
+    window._show_maintenance_dialog()
+    window.maintenance_quit_button.click()
+    app.processEvents()
+
+    assert "STOP" not in client.commands
+    assert "CLOSE_ATTEMPT" in client.commands
+    assert window.isVisible() is False
+    assert window.timer.isActive() is False
+
+
+def _send_mouse_event(
+    widget: QLabel,
+    event_type: QEvent.Type,
+    buttons: Qt.MouseButton,
+) -> None:
+    event = QMouseEvent(
+        event_type,
+        QPointF(1.0, 1.0),
+        QPointF(1.0, 1.0),
+        QPointF(1.0, 1.0),
+        Qt.MouseButton.LeftButton,
+        buttons,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def _send_touch_event(
+    widget: QLabel,
+    event_type: QEvent.Type,
+    state: QEventPoint.State,
+    position: QPointF,
+) -> None:
+    device = QPointingDevice(
+        "test touchscreen",
+        1,
+        QInputDevice.DeviceType.TouchScreen,
+        QPointingDevice.PointerType.Finger,
+        QInputDevice.Capability.Position,
+        1,
+        0,
+    )
+    global_position = QPointF(widget.mapToGlobal(position.toPoint()))
+    point = QEventPoint(
+        0,
+        state,
+        position,
+        global_position,
+    )
+    event = QTouchEvent(
+        event_type,
+        device,
+        Qt.KeyboardModifier.NoModifier,
+        [point],
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def _process_events_for(app: QApplication, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.002)
 
 
 class RecordingClient:
@@ -130,6 +471,57 @@ class RecordingClient:
 
     def close(self) -> None:
         self.commands.append("CLOSE")
+
+
+class ReadyRecipeClient(RecordingClient):
+    requires_active_session = True
+    supports_legacy_logging = False
+    session_state = "READY"
+
+
+class LostClosingClient(ReadyRecipeClient):
+    session_state = "LOST"
+
+    def stop(self) -> ParsedMessage:
+        raise AssertionError("STOP must not be attempted while LOST")
+
+    def neopixel_off(self) -> ParsedMessage:
+        raise Esp32ClientError("transport lost")
+
+    def close(self) -> None:
+        self.commands.append("CLOSE_ATTEMPT")
+        raise Esp32ClientError("transport already closed")
+
+
+def ready_recipe_controller(
+    *,
+    status_logger: StatusCsvLogger | None = None,
+) -> tuple[AppController, ReadyRecipeClient]:
+    client = ReadyRecipeClient()
+    controller = AppController(client, status_logger=status_logger)
+    controller.state.connected = True
+    controller.state.session_state = "READY"
+    controller.state.system_state = "READY"
+    controller.state.comm_state = "ACTIVE"
+    controller.state.safety = "OK"
+    controller.state.error_latched = False
+    return controller, client
+
+
+def write_recipe(path: Path, steps: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"name": "UI recipe", "steps": steps}),
+        encoding="utf-8",
+    )
+
+
+def wait_for_recipe(controller: AppController, state: RecipeRunState) -> None:
+    deadline = time.monotonic() + 1.0
+    while controller.recipe_progress.state is not state:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"recipe did not reach {state.value}")
+        time.sleep(0.005)
 
 
 def test_controller_starts_pid_with_fake_client() -> None:
@@ -325,9 +717,10 @@ def test_state_history_receives_log_point_and_caps_to_1500() -> None:
     assert controller.state.temp_history[-1][1] == 34.0
 
 
-def test_layout_constants_fit_1280x720() -> None:
+def test_layout_constants_fit_1280x720(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
-    window = MainWindow(AppController(FakeEsp32Client()))
+    controller = AppController(FakeEsp32Client(), status_logger=StatusCsvLogger(tmp_path))
+    window = MainWindow(controller)
     window.timer.stop()
     window.show()
     app.processEvents()
@@ -364,6 +757,8 @@ def test_layout_constants_fit_1280x720() -> None:
     assert timelapse_cards[0].y() > pump_cards[0].geometry().bottom()
     assert window.home_camera_preview.size().width() == 464
     assert window.home_camera_preview.size().height() == 348
+    window._camera_mode = "live"
+    window.timelapse_service._set_snapshot(live_running=True)
     window._camera_image = QImage(320, 240, QImage.Format.Format_RGB32)
     window._camera_image.fill(0x216EE5)
     window._paint_camera_image()
@@ -384,13 +779,17 @@ def test_layout_constants_fit_1280x720() -> None:
     assert window.clear_button.y() == window.stop_button.y()
     assert window.logs_button.y() == window.stop_button.y()
     assert window.log_view.geometry().bottom() <= window.home_page.height()
+    assert window.logs_button.text() == "START LOGGING"
     window.logs_button.click()
     app.processEvents()
-    assert window.log_view.isVisible() is True
-    assert window.logs_button.text() == "HIDE LOGS"
+    assert controller.logging_active is True
+    assert window.log_view.isVisible() is False
+    assert window.logs_button.text() == "STOP LOGGING"
     assert window.log_view.geometry().bottom() <= window.home_page.height()
     window.logs_button.click()
     app.processEvents()
+    assert controller.logging_active is False
+    assert window.logs_button.text() == "START LOGGING"
     assert window.log_view.isVisible() is False
 
     window.setFixedSize(SCREEN_WIDTH, 640)
@@ -400,6 +799,271 @@ def test_layout_constants_fit_1280x720() -> None:
         camera_cards[0].geometry().bottom(),
     )
     assert window.log_view.isVisible() is False
+
+
+def test_recipes_page_discovers_files_and_reports_invalid_selection(tmp_path: Path) -> None:
+    good = tmp_path / "a-good.json"
+    good.write_text(
+        '{"name":"Good recipe","steps":[{"action":"WAIT","seconds":1}]}',
+        encoding="utf-8",
+    )
+    (tmp_path / "z-bad.json").write_text("{", encoding="utf-8")
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(
+        AppController(FakeEsp32Client()),
+        recipe_store=RecipeStore(tmp_path),
+    )
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+
+    assert window.recipes_button.isVisible()
+    assert window.recipes_button.geometry().right() <= window.home_page.width()
+    assert window.stop_button.isVisible()
+    assert window.logs_button.isVisible()
+    assert window.recipe_combo.count() == 3
+    assert [window.recipe_combo.itemText(index) for index in range(3)] == [
+        "a-good.json",
+        "test_simple.json",
+        "z-bad.json",
+    ]
+
+    window.recipes_button.click()
+    app.processEvents()
+    assert window.pages.currentIndex() == window.PAGE_RECIPES
+
+    window.recipe_combo.setCurrentText("a-good.json")
+    app.processEvents()
+    assert window.recipe_name_label.text() == "Good recipe"
+
+    window.recipe_combo.setCurrentText("z-bad.json")
+    app.processEvents()
+    assert window.recipe_state_label.text() == "Error"
+    assert window.recipe_start_button.isEnabled() is False
+
+
+def test_recipes_designer_page_preserves_navigation_and_global_stop(tmp_path: Path) -> None:
+    client = RecordingClient()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(
+        AppController(client),
+        recipe_store=RecipeStore(tmp_path),
+    )
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+
+    back_button = window.recipes_page.findChild(QPushButton, "recipes_back_button")
+    reconnect_button = window.recipes_page.findChild(
+        QPushButton,
+        "recipes_reconnect_button",
+    )
+    stop_button = window.recipes_page.findChild(
+        QPushButton,
+        "recipes_global_stop_button",
+    )
+
+    assert back_button is not None
+    assert reconnect_button is not None
+    assert stop_button is not None
+
+    window.show_recipes_page()
+    back_button.click()
+    assert window.pages.currentIndex() == window.PAGE_HOME
+
+    client.commands.clear()
+    stop_button.click()
+    assert "STOP" in client.commands
+
+
+def test_recipe_start_renders_progress_and_disables_manual_activation(
+    tmp_path: Path,
+) -> None:
+    write_recipe(
+        tmp_path / "a-running.json",
+        [
+            {"action": "WAIT", "seconds": 30},
+            {"action": "HEATER_OFF"},
+        ],
+    )
+    controller, client = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+    window.show()
+    app.processEvents()
+    client.commands.clear()
+
+    window.recipe_start_button.click()
+    deadline = time.monotonic() + 0.2
+    while controller.recipe_progress.step_number != 1:
+        if time.monotonic() >= deadline:
+            raise AssertionError("recipe did not start first step")
+        time.sleep(0.005)
+    window._render()
+    app.processEvents()
+
+    assert window.recipe_state_label.text() == "Running"
+    assert window.recipe_progress_label.text() == "step 1 / 2"
+    assert window.recipe_step_label.text() == "WAIT"
+    assert window.recipe_start_button.isEnabled() is False
+    for control in (
+        window.start_button,
+        window.temperature_start_button,
+        window.pump_start_button,
+        window.pump_prime_button,
+        window.test_neopixel_on_button,
+        window.test_brightness_spin,
+    ):
+        assert control.isEnabled() is False
+    global_stops = [
+        button
+        for button in window.findChildren(QPushButton)
+        if button.text() == "STOP"
+    ]
+    assert global_stops
+    assert all(button.isEnabled() for button in global_stops)
+
+    controller.cancel_recipe()
+
+
+def test_stop_recipe_skips_remaining_steps_and_renders_stopped(tmp_path: Path) -> None:
+    write_recipe(
+        tmp_path / "a-stop.json",
+        [
+            {"action": "WAIT", "seconds": 30},
+            {"action": "HEATER_OFF"},
+        ],
+    )
+    controller, client = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+    client.commands.clear()
+    window.recipe_start_button.click()
+    deadline = time.monotonic() + 0.2
+    while controller.recipe_progress.step_number != 1:
+        if time.monotonic() >= deadline:
+            raise AssertionError("recipe did not start first step")
+        time.sleep(0.005)
+
+    window.recipe_stop_button.click()
+    wait_for_recipe(controller, RecipeRunState.STOPPED)
+    deadline = time.monotonic() + 0.2
+    while "STOP" not in client.commands and time.monotonic() < deadline:
+        time.sleep(0.005)
+    window._render()
+
+    assert window.recipe_state_label.text() == "Stopped"
+    assert "STOP" in client.commands
+    assert "PID_OFF" not in client.commands
+
+
+def test_recipe_completion_timeout_and_terminal_errors_render(tmp_path: Path) -> None:
+    write_recipe(tmp_path / "a-complete.json", [{"action": "WAIT", "seconds": 0}])
+    controller, _ = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+
+    window.recipe_start_button.click()
+    wait_for_recipe(controller, RecipeRunState.COMPLETED)
+    window._render()
+    assert window.recipe_state_label.text() == "Completed"
+    assert window.recipe_progress_label.text() == "step 1 / 1"
+
+    write_recipe(
+        tmp_path / "a-timeout.json",
+        [
+            {
+                "action": "WAIT_TEMPERATURE",
+                "target_c": 44.3,
+                "tolerance_c": 0.3,
+                "timeout_s": 0.02,
+            }
+        ],
+    )
+    window.recipe_combo.insertItem(0, "a-timeout.json", tmp_path / "a-timeout.json")
+    window.recipe_combo.setCurrentIndex(0)
+    window.recipe_start_button.click()
+    wait_for_recipe(controller, RecipeRunState.ERROR)
+    window._render()
+
+    assert window.recipe_state_label.text() == "Error"
+    assert "temperature timeout" in window.recipe_error_label.text()
+
+
+def test_fault_and_lost_errors_stay_terminal_after_ready_render(tmp_path: Path) -> None:
+    write_recipe(tmp_path / "a-wait.json", [{"action": "WAIT", "seconds": 30}])
+    controller, _ = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+
+    for reason in ("ESP32 FAULT", "Connection LOST"):
+        window.recipe_start_button.click()
+        deadline = time.monotonic() + 0.2
+        while controller.recipe_progress.step_number != 1:
+            if time.monotonic() >= deadline:
+                raise AssertionError("recipe did not start")
+            time.sleep(0.005)
+        controller._recipe_runner.fail(reason, request_stop=False)
+        wait_for_recipe(controller, RecipeRunState.ERROR)
+        controller.state.connected = True
+        controller.state.session_state = "READY"
+        controller.state.system_state = "READY"
+        controller.state.comm_state = "ACTIVE"
+        window._render()
+
+        assert window.recipe_state_label.text() == "Error"
+        assert window.recipe_error_label.text() == reason
+        assert controller.recipe_progress.state is RecipeRunState.ERROR
+
+
+def test_recipe_does_not_change_existing_logging_lifecycle(tmp_path: Path) -> None:
+    recipe_dir = tmp_path / "recipes"
+    write_recipe(recipe_dir / "a-complete.json", [{"action": "WAIT", "seconds": 0}])
+    logger = StatusCsvLogger(tmp_path / "logs")
+    controller, _ = ready_recipe_controller(status_logger=logger)
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(recipe_dir))
+    window.timer.stop()
+    controller.start_logging()
+
+    window.recipe_start_button.click()
+    wait_for_recipe(controller, RecipeRunState.COMPLETED)
+    window._render()
+
+    assert controller.logging_active is True
+    controller.stop_logging()
+
+
+def test_global_stop_cancels_recipe_before_ui_cleanup_and_hardware_stop(
+    tmp_path: Path,
+) -> None:
+    write_recipe(tmp_path / "a-wait.json", [{"action": "WAIT", "seconds": 30}])
+    controller, _ = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+    window.recipe_start_button.click()
+    order: list[str] = []
+
+    controller.cancel_recipe = lambda reason="Stopped by operator": order.append("cancel")
+    window.timelapse_service.stop = lambda: order.append("timelapse")
+    window._stop_live_video = lambda: order.append("video")
+    controller.timelapse_neopixel_off = lambda: order.append("neopixel")
+    controller.stop = lambda: order.append("hardware_stop")
+
+    window._stop()
+
+    assert order == [
+        "cancel",
+        "timelapse",
+        "video",
+        "neopixel",
+        "hardware_stop",
+    ]
 
 
 def test_camera_format_selection_prefers_largest_four_three_mode() -> None:
@@ -693,7 +1357,7 @@ def test_main_window_restores_user_preferences_between_sessions() -> None:
     first.interval_spin.setValue(7)
     first.interval_unit.setCurrentIndex(1)
     first._set_timelapse_brightness_value(42, send_to_esp32=False)
-    first.light_duration_spin.setValue(2.3)
+    first.light_stabilization_spin.setValue(2300)
     first.total_duration_spin.setValue(90)
     first.infinite_check.setChecked(True)
     first.test_record_video_check.setChecked(True)
@@ -712,7 +1376,7 @@ def test_main_window_restores_user_preferences_between_sessions() -> None:
     assert second.interval_unit.currentData() == 60
     assert second.timelapse_brightness_spin.value() == 42
     assert second.test_brightness_spin.value() == 42
-    assert second.light_duration_spin.value() == 2.3
+    assert second.light_stabilization_spin.value() == 2300
     assert second.total_duration_spin.value() == 90
     assert second.infinite_check.isChecked() is True
     assert second.test_record_video_check.isChecked() is True
@@ -783,7 +1447,10 @@ def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
     assert window.pages.currentIndex() == MainWindow.PAGE_TIMELAPSE
     assert window.storage_combo.currentData() == "internal"
     assert window.timelapse_brightness_spin.value() == 80
-    assert window.light_duration_spin.value() == 1.0
+    assert window.light_stabilization_spin.value() == 2500
+    assert window._timelapse_settings().light_duration_s == 2.5
+    labels = {label.text() for label in window.timelapse_page.findChildren(QLabel)}
+    assert "LED stabilization before capture (ms)" in labels
     assert window.home_timelapse_status.text() == "Stopped"
     assert "Path:" in window.timelapse_path.text()
     assert window.timelapse_stack.currentIndex() == 0
@@ -819,8 +1486,8 @@ def test_timelapse_fields_use_large_step_buttons() -> None:
         window.interval_plus_button,
         window.timelapse_brightness_minus_button,
         window.timelapse_brightness_plus_button,
-        window.light_duration_minus_button,
-        window.light_duration_plus_button,
+        window.light_stabilization_minus_button,
+        window.light_stabilization_plus_button,
         window.total_duration_minus_button,
         window.total_duration_plus_button,
         window.test_brightness_minus_button,
@@ -844,10 +1511,10 @@ def test_timelapse_step_buttons_update_numeric_fields() -> None:
     assert window.timelapse_brightness_spin.value() == 81
     assert window.test_brightness_spin.value() == 81
 
-    window.light_duration_minus_button.click()
-    assert window.light_duration_spin.value() == 0.9
-    window.light_duration_plus_button.click()
-    assert window.light_duration_spin.value() == 1.0
+    window.light_stabilization_minus_button.click()
+    assert window.light_stabilization_spin.value() == 2400
+    window.light_stabilization_plus_button.click()
+    assert window.light_stabilization_spin.value() == 2500
 
     window.total_duration_minus_button.click()
     assert window.total_duration_spin.value() == 59
@@ -974,7 +1641,8 @@ def test_live_video_recording_uses_selected_internal_storage(tmp_path, monkeypat
     assert destinations[0].name.startswith("video_")
     assert destinations[0].suffix == ".mp4"
     assert window._video_recorder is recorder
-    assert window.home_camera_badge.text() == "Recording"
+    assert window.home_camera_badge.text() == "Live"
+    assert window.camera_preview_badge.text() == "Recording"
     assert "video recording started" in "\n".join(window.controller.logs)
 
     window._stop_live_video()
@@ -1061,7 +1729,7 @@ def test_test_capture_runs_without_live_and_toggles_neopixel(tmp_path, monkeypat
         return True
 
     monkeypatch.setattr(window, "_start_usb_camera", fake_start_usb_camera)
-    window.light_duration_spin.setValue(0.0)
+    window.light_stabilization_spin.setValue(0)
 
     window._test_capture()
 
@@ -1069,10 +1737,14 @@ def test_test_capture_runs_without_live_and_toggles_neopixel(tmp_path, monkeypat
     assert len(saved) == 1
     assert window.timelapse_service.snapshot().last_file == str(saved[0])
     assert window._camera_mode == "idle"
-    assert window.home_camera_badge.text() == "Last picture"
+    assert window.home_camera_badge.text() == "No active preview"
     assert window.timelapse_camera_badge.text() == "Last picture"
     assert window.camera_preview_badge.text() == "Last picture"
-    assert window.home_camera_preview.pixmap() is not None
+    assert window.home_camera_preview.pixmap().isNull()
+    assert window.home_camera_preview.text() == (
+        "No active preview\n"
+        "Start Live Preview or a Time-lapse to view images."
+    )
     assert window.timelapse_live_preview.pixmap() is not None
     assert window.camera_preview.pixmap() is not None
     assert client.commands == [
@@ -1105,6 +1777,85 @@ def test_timelapse_camera_preview_uses_only_saved_images(tmp_path) -> None:
     assert window._last_picture_path == str(saved)
     assert window._preview_badge_text() == "Last picture"
     assert window._preview_image().pixelColor(0, 0).name() == "#0022cc"
+
+
+def test_dashboard_camera_idle_clears_stale_capture_and_explains_how_to_start() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    stale = QImage(32, 24, QImage.Format.Format_RGB32)
+    stale.fill(0xAA0000)
+    with window._camera_image_lock:
+        window._last_picture_image = stale
+        window._last_picture_path = "/tmp/old-session.jpg"
+    window._camera_mode = "idle"
+
+    window._render()
+
+    assert window.home_camera_badge.text() == "No active preview"
+    assert window.home_camera_preview.pixmap().isNull()
+    assert window.home_camera_preview.text() == (
+        "No active preview\n"
+        "Start Live Preview or a Time-lapse to view images."
+    )
+
+
+def test_dashboard_camera_waits_for_first_current_timelapse_image() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    stale = QImage(32, 24, QImage.Format.Format_RGB32)
+    stale.fill(0xAA0000)
+    with window._camera_image_lock:
+        window._last_picture_image = stale
+        window._last_picture_path = "/tmp/old-session.jpg"
+    window._camera_mode = "timelapse"
+    window.timelapse_service._set_snapshot(running=True, last_file="")
+
+    window._render()
+
+    assert window.home_camera_badge.text() == "Time-lapse"
+    assert window.home_camera_preview.pixmap().isNull()
+    assert window.home_camera_preview.text() == "Waiting for first time-lapse image..."
+
+
+def test_dashboard_camera_uses_latest_image_from_current_timelapse_session(
+    tmp_path,
+) -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    current_path = tmp_path / "current.jpg"
+    current = QImage(40, 30, QImage.Format.Format_RGB32)
+    current.fill(0x0022CC)
+    assert current.save(str(current_path), "JPG")
+    window._camera_mode = "timelapse"
+    window.timelapse_service._set_snapshot(
+        running=True,
+        last_file=str(current_path),
+    )
+
+    window._render()
+
+    assert window.home_camera_badge.text() == "Time-lapse"
+    assert window.home_camera_preview.pixmap() is not None
+
+
+def test_dashboard_camera_live_frame_has_priority() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    live = QImage(32, 24, QImage.Format.Format_RGB32)
+    live.fill(0x149653)
+    with window._camera_image_lock:
+        window._camera_image = live
+    window._camera_mode = "live"
+    window.timelapse_service._set_snapshot(live_running=True, running=True)
+
+    window._render()
+
+    assert window.home_camera_badge.text() == "Live"
+    assert window.home_camera_preview.pixmap() is not None
 
 
 def test_timelapse_stop_button_stays_visible_on_both_tabs() -> None:
@@ -1173,19 +1924,93 @@ def test_pump_page_large_step_buttons_use_fine_steps_below_10_rpm() -> None:
     window._nudge_pump_target(1)
     assert window.controller.state.pump.target_rpm == 9.9
     assert window.pump_spin.value() == 9.9
-    assert window.pump_target_rpm.text() == "9.9 RPM"
+    assert window.pump_target_rpm.text() == "+9.9 RPM"
 
     window._nudge_pump_target(1)
     assert window.controller.state.pump.target_rpm == 10.0
-    assert window.pump_target_rpm.text() == "10 RPM"
+    assert window.pump_target_rpm.text() == "+10.0 RPM"
 
     window._nudge_pump_target(1)
     assert window.controller.state.pump.target_rpm == 11.0
-    assert window.pump_target_rpm.text() == "11 RPM"
+    assert window.pump_target_rpm.text() == "+11.0 RPM"
 
     window._set_pump_target_rpm(10.0)
     window._nudge_pump_target(-1)
     assert window.controller.state.pump.target_rpm == 9.9
+
+
+def test_pump_slider_gesture_preserves_fractional_target_with_relative_steps() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.pump.target_rpm = 3.5
+    controller.state.pump.running = False
+    window._render()
+
+    window._begin_pump_slider_gesture()
+    initial_position = window.pump_slider.value()
+    window.pump_slider.setValue(initial_position + 1)
+    assert controller.state.pump.target_rpm == 4.5
+    window.pump_slider.setValue(initial_position + 2)
+    assert controller.state.pump.target_rpm == 5.5
+    window.pump_slider.setValue(initial_position + 7)
+    assert controller.state.pump.target_rpm == 10.5
+    window._end_pump_slider_gesture()
+
+    assert controller.wait_for_pump_updates(1.0)
+    assert controller.state.pump.running is False
+
+
+def test_pump_page_accepts_full_signed_range() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+
+    assert window.pump_slider.minimum() == -100
+    assert window.pump_slider.maximum() == 100
+    assert window.pump_spin.minimum() == -100.0
+    assert window.pump_spin.maximum() == 100.0
+    assert window.pump_spin.singleStep() == 0.1
+
+    window._set_pump_target_rpm(-10.0)
+    app.processEvents()
+
+    assert window.controller.state.pump.target_rpm == -10.0
+    assert window.pump_target_rpm.text() == "-10.0 RPM"
+    assert "Target: -10.0 RPM" in window.pump_info.text()
+    assert "Requested direction: CCW" in window.pump_info.text()
+
+
+def test_pump_page_displays_only_confirmed_reported_direction() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window._set_pump_target_rpm(-10.0)
+    window._start_pump()
+    app.processEvents()
+
+    assert window.controller.state.pump.direction == "CCW"
+    assert "Reported direction: CCW" in window.pump_info.text()
+
+    window.controller.state.pump.readback = False
+    window._render()
+
+    assert "Reported direction: Unconfirmed" in window.pump_info.text()
+
+
+def test_fake_pump_models_bidirectional_capability_and_direction() -> None:
+    client = FakeEsp32Client()
+
+    start = client.pump_start(10.0, "CCW")
+    update = client.pump_set_rpm(4.0, "CCW")
+    prime = client.pump_prime()
+
+    assert start.fields["pump_bidirectional_supported"] is True
+    assert start.fields["pump_direction"] == "CCW"
+    assert update.fields["pump_rpm"] == 4.0
+    assert update.fields["pump_direction"] == "CCW"
+    assert prime.fields["pump_direction"] == "CW"
 
 
 def test_pump_page_uses_large_step_buttons() -> None:
@@ -1197,6 +2022,41 @@ def test_pump_page_uses_large_step_buttons() -> None:
     assert window.pump_plus_button.text() == "+"
     assert window.pump_minus_button.width() >= 90
     assert window.pump_plus_button.height() >= 70
+
+
+def test_pump_page_uses_single_wide_touch_first_control_card() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window.show_pump_page()
+    window.show()
+    app.processEvents()
+
+    assert window.pump_control_card.width() >= 1100
+    assert window.pump_slider.width() >= 900
+    assert window.pump_slider.height() >= 48
+    assert window.pump_target_rpm.objectName() == "hugeValue"
+    assert window.pump_start_button.width() >= 200
+    assert window.pump_stop_button.width() >= 200
+    assert window.pump_start_button.height() >= 68
+    assert window.pump_stop_button.height() >= 68
+
+
+def test_pump_page_keeps_critical_status_and_removes_future_placeholders() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    window.controller.state.last_error = "PUMP TEST ERROR"
+    window._render()
+
+    status = window.pump_info.text()
+    page_text = "\n".join(label.text() for label in window.pump_page.findChildren(QLabel))
+    assert "Requested direction:" in status
+    assert "Reported direction:" in status
+    assert "Readback:" in status
+    assert "PUMP TEST ERROR" in status
+    assert "Tubing:" not in page_text
+    assert "future calibration" not in page_text
 
 
 def test_camera_page_contains_live_controls_and_full_preview() -> None:
