@@ -524,7 +524,7 @@ def test_heartbeat_uses_the_same_real_v2_client_between_rj_retries():
         def close(self):
             self.is_open = False
 
-        def write(self, data):
+        def write(self, data, *, timeout_s):
             request = json.loads(data)
             command = request["cmd"]
             self.commands.append(command)

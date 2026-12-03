@@ -38,7 +38,7 @@ class SessionTransport:
         self.is_open = False
         self.close_count += 1
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float) -> None:
         self.writes.append(data)
 
     def read_line(self, timeout_s: float) -> bytes | None:

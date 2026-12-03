@@ -30,7 +30,7 @@ class MemoryTransport:
     def close(self) -> None:
         self.is_open = False
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float) -> None:
         self.writes.append(data)
 
     def read_line(self, timeout_s: float) -> bytes | None:
@@ -527,10 +527,10 @@ class BlockingTransport(MemoryTransport):
         self.release_first_read = threading.Event()
         self.second_write_attempted = threading.Event()
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float) -> None:
         if self.first_read_started.is_set() and not self.release_first_read.is_set():
             self.second_write_attempted.set()
-        super().write(data)
+        super().write(data, timeout_s=timeout_s)
 
     def read_line(self, timeout_s: float) -> bytes | None:
         if not self.first_read_started.is_set():

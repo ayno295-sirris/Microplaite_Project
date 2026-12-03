@@ -21,12 +21,14 @@ class FakeSerial(io.RawIOBase):
     def __init__(self, responses: list[bytes], timeout: float) -> None:
         self.responses = deque(responses)
         self.timeout = timeout
+        self.write_timeout = None
         self.is_open = True
         self.writes: list[bytes] = []
         self.flush_count = 0
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes) -> int:
         self.writes.append(data)
+        return len(data)
 
     def flush(self) -> None:
         self.flush_count += 1
@@ -59,9 +61,9 @@ def test_serial_transport_opens_writes_reads_and_closes() -> None:
     transport.close()
 
     kwargs, serial = created[0]
-    assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 1.0}
+    assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 1.0, "write_timeout": 1.0}
     assert serial.writes == [b"\n", b'{"v":2}\n']
-    assert serial.flush_count == 2
+    assert serial.flush_count == 0
     assert serial.timeout == 1.0
     assert line == b'{"v":2}\r\n'
     assert transport.is_open is False
@@ -74,7 +76,7 @@ def test_open_terminates_partial_line_before_first_request() -> None:
     transport.open()
 
     assert serial.writes == [b"\n"]
-    assert serial.flush_count == 1
+    assert serial.flush_count == 0
 
 
 def test_serial_transport_wraps_open_error() -> None:
@@ -167,3 +169,59 @@ def test_serial_response_size_limit(size, ending) -> None:
             client.ping()
         assert error.value.kind is ProtocolErrorKind.RESPONSE_TOO_LARGE
     client.close()
+
+
+def test_heartbeat_blocked_serial_write_obeys_exchange_deadline() -> None:
+    now = [0.0]
+
+    class BlockedSerial(FakeSerial):
+        def write(self, data):
+            if data == b"\n":
+                self.writes.append(data)
+                return len(data)
+            if self.write_timeout is None:
+                now[0] += 0.35
+                return len(data)
+            now[0] += self.write_timeout
+            raise TimeoutError("serial output remained blocked")
+
+    serial = BlockedSerial([], timeout=1.0)
+    transport = SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial)
+    client = V2Client(transport, clock=lambda: now[0])
+    client.open()
+
+    with pytest.raises(V2TransportError, match="serial output remained blocked"):
+        client.heartbeat(timeout_s=0.1)
+
+    assert now[0] == pytest.approx(0.1)
+    assert serial.flush_count == 0
+    assert not client.is_open
+
+
+def test_heartbeat_read_uses_only_time_left_after_writing(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(v2_serial_transport, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class SlowWriteSerial(FakeSerial):
+        def write(self, data):
+            if data != b"\n":
+                now[0] += 0.06
+            self.writes.append(data)
+            return len(data)
+
+        def read(self, size):
+            now[0] += self.timeout
+            return b""
+
+    serial = SlowWriteSerial([], timeout=1.0)
+    client = V2Client(
+        SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial),
+        clock=lambda: now[0],
+    )
+    client.open()
+
+    with pytest.raises(V2TimeoutError):
+        client.heartbeat(timeout_s=0.1)
+
+    assert now[0] == pytest.approx(0.1)
+    assert serial.flush_count == 0

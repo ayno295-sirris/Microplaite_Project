@@ -269,15 +269,14 @@ class V2Client:
         before_write: Callable[[], None] | None = None,
         timeout_s: float | None = None,
     ) -> V2Response:
-        # timeout_s, when given, bounds the whole exchange including the UART lock wait.
+        # Heartbeat spends its budget waiting for the lock, writing and reading.
         if timeout_s is None:
             self._request_lock.acquire()
-            read_timeout_s = self.timeout_s
+            deadline = self._clock() + self.timeout_s
         else:
             deadline = self._clock() + timeout_s
             if not self._request_lock.acquire(timeout=max(0.0, timeout_s)):
                 raise V2TimeoutError(f"UART busy: {command} not sent within {timeout_s:.2f} s")
-            read_timeout_s = deadline - self._clock()
         try:
             if not self.transport.is_open:
                 raise V2TransportError("TRANSPORT_NOT_OPEN: call client.open() explicitly")
@@ -285,8 +284,11 @@ class V2Client:
             encoded = self._serialize_request(request_id, command, fields)
             if before_write is not None:
                 before_write()
-            self.transport.write(encoded + b"\n")
-            return self._read_correlated_response(request_id, expected_type, read_timeout_s)
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise V2TimeoutError(f"Timed out before writing {command}")
+            self.transport.write(encoded + b"\n", timeout_s=remaining)
+            return self._read_correlated_response(request_id, expected_type, deadline)
         finally:
             self._request_lock.release()
 
@@ -329,9 +331,8 @@ class V2Client:
         return encoded
 
     def _read_correlated_response(
-        self, request_id: int, expected_type: str, timeout_s: float
+        self, request_id: int, expected_type: str, deadline: float
     ) -> V2Response:
-        deadline = self._clock() + timeout_s
         while True:
             remaining = deadline - self._clock()
             if remaining <= 0:
