@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -27,6 +28,8 @@ from microplaite_ui.services.recipe_runner import (
 )
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
 from microplaite_ui.services.status_csv_logger import StatusCsvLogger
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AppController:
@@ -65,6 +68,7 @@ class AppController:
         return self.refresh_status()
 
     def reconnect(self) -> AppState:
+        LOGGER.info("Operator requested ESP32 reconnect")
         self._cancel_pump_automation()
         self.state.pump.confirmation_error = ""
         self.state.pump.sent_target_rpm = None
@@ -130,6 +134,7 @@ class AppController:
         return self._call(self.client.pid_off)
 
     def stop(self) -> AppState:
+        LOGGER.warning("Global STOP requested")
         self._cancel_pump_automation()
         self.state.pump.confirmation_error = ""
         self.cancel_recipe()
@@ -626,6 +631,7 @@ class AppController:
         self._cancel_pump_automation()
 
     def _set_pump_error(self, message: str) -> str:
+        LOGGER.warning("Pump: %s", message)
         self.state.last_message = message
         self.state.pump.confirmation_error = message
         self.state.pump.confirmation_pending = False
@@ -637,9 +643,11 @@ class AppController:
             path = self._status_logger.start()
         except OSError as exc:
             self.logging_error = f"Enregistrement impossible. {exc}"
+            LOGGER.warning("CSV logging could not start: %s", exc)
             self.logs.append(self.logging_error)
             return None
         self.logging_error = ""
+        LOGGER.info("CSV logging started: %s", path)
         self.logs.append(f"Logging started: {path}")
         return path
 
@@ -649,9 +657,11 @@ class AppController:
             self._status_logger.stop()
         except OSError as exc:
             self.logging_error = f"Logging close failed: {exc}"
+            LOGGER.warning("CSV logging close failed: %s", exc)
             self.logs.append(self.logging_error)
             return
         if was_active:
+            LOGGER.info("CSV logging stopped")
             self.logs.append("Logging stopped")
 
     @property
@@ -870,6 +880,7 @@ class AppController:
             self._mark_connection_lost(str(exc))
             return None
         except Exception as exc:
+            LOGGER.exception("Unexpected error during ESP32 command")
             self._cancel_pump_automation()
             self.state.connected = False
             self.state.last_message = f"Unexpected error: {exc}"
@@ -890,6 +901,7 @@ class AppController:
             self._mark_connection_lost(reason or "V2 session LOST")
 
     def _mark_connection_lost(self, message: str) -> None:
+        LOGGER.warning("ESP32 connection lost: %s", message)
         mark_session_lost = getattr(self.client, "mark_session_lost", None)
         if callable(mark_session_lost):
             mark_session_lost(message)
@@ -949,6 +961,7 @@ class AppController:
                 self._recipe_runner.fail("ESP32 FAULT", request_stop=True)
             self._recipe_runner.publish_status(sample)
         if message.error:
+            LOGGER.warning("ESP32 error reply %s: %s", message.raw, message.error)
             self.state.last_error = message.error
             self._cancel_pump_automation()
         elif self.state.last_error == "ESP32 not connected":
@@ -970,6 +983,7 @@ class AppController:
                 self._status_logger.write_status(self.state)
             except OSError as exc:
                 self.logging_error = f"Logging stopped after write failure: {exc}"
+                LOGGER.warning("CSV write failed, logging stopped: %s", exc)
                 self.logs.append(self.logging_error)
                 self.stop_logging()
         self.state.last_message = message.error or message.raw or "OK"

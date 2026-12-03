@@ -1,0 +1,28 @@
+# systemd user unit for Microplaite Control. Template only: it is not installed
+# automatically. Replace @LAUNCHER@ with the absolute path of
+# scripts/launch_microplaite_ui.sh, remove the desktop autostart entry (only one
+# instance may drive the ESP32), then:
+#   cp microplaite-control.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now microplaite-control.service
+# Output goes to the journal (journalctl --user -u microplaite-control) and to
+# ~/MicroplaiteData/logs/microplaite.log.
+
+[Unit]
+Description=Microplaite Control GUI
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@LAUNCHER@ --fullscreen
+# SIGTERM closes the window: camera, CSV and serial session are shut down cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+# Exit code 2: another instance already holds the lock, do not restart in a loop.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=graphical-session.target

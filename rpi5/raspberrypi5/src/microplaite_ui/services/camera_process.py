@@ -1,6 +1,7 @@
 """Supervise the camera process without waiting on it from Qt."""
 
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -9,10 +10,14 @@ import time
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
+from PySide6.QtCore import QIODevice, QObject, QProcess, QProcessEnvironment, QTimer, Signal
 from PySide6.QtGui import QImage
 
+from microplaite_ui.config import app_log_dir
 from microplaite_ui.services.storage import StorageError
+
+LOGGER = logging.getLogger(__name__)
+WORKER_LOG_MAX_BYTES = 2 * 1024 * 1024
 
 
 def publish(path, data):
@@ -114,6 +119,8 @@ class CameraProcess(QObject):
 
     def _set_status(self, state, detail=""):
         if self._status != (state, detail):
+            level = logging.WARNING if state in {"retry", "error"} else logging.INFO
+            LOGGER.log(level, "Camera %s%s", state, f": {detail}" if detail else "")
             self._status = (state, detail)
             self.status_changed.emit(state, detail)
 
@@ -133,7 +140,21 @@ class CameraProcess(QObject):
         self._deadline = time.monotonic() + self.START_TIMEOUT
         self._stop_at = None
         self._set_status("opening")
+        self._redirect_worker_stderr()
         self._process.start(sys.executable, self._worker_args(folder))
+
+    def _redirect_worker_stderr(self):
+        # Keep native camera and encoder messages, bounded to one previous copy.
+        path = app_log_dir() / "camera-worker.log"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > WORKER_LOG_MAX_BYTES:
+                path.replace(path.with_name(path.name + ".1"))
+        except OSError as exc:
+            LOGGER.warning("Camera worker log unavailable (%s): %s", path, exc)
+            self._process.setStandardErrorFile(QProcess.nullDevice())
+            return
+        self._process.setStandardErrorFile(str(path), QIODevice.OpenModeFlag.Append)
 
     def _poll(self):
         now = time.monotonic()
@@ -226,6 +247,7 @@ class CameraProcess(QObject):
         self._folder.cleanup()
         self._folder = None
         if video.get("path"):
+            LOGGER.info("Video saved: %s", video["path"])
             self.video_saved.emit(video["path"])
         if not stopped or self._mode is not None:
             detail = status.get("detail") or "Camera process exited"

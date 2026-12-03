@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from enum import Enum
@@ -10,6 +11,7 @@ from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Status
 from microplaite_ui.esp32.v2_transport import V2TransportError
 
 DEFAULT_HEARTBEAT_PERIOD_S = 0.5
+LOGGER = logging.getLogger(__name__)
 
 
 class SessionState(Enum):
@@ -64,6 +66,7 @@ class V2Session:
             self._mark_lost_locked("ESP32 supervision timed out")
 
     def _mark_lost_locked(self, reason: str) -> None:
+        LOGGER.warning("V2 session LOST: %s", reason)
         self.loss_reason = reason
         self._state = SessionState.LOST
         self._stop_event.set()
@@ -86,7 +89,8 @@ class V2Session:
             self.client.ping()
             status = self.client.status()
             self.client.sync()
-        except (V2ClientError, V2TransportError):
+        except (V2ClientError, V2TransportError) as exc:
+            LOGGER.warning("V2 session open failed: %s", exc)
             self._set_state(SessionState.LOST)
             raise
 
@@ -110,9 +114,16 @@ class V2Session:
                 self._state = SessionState.LOST
                 self._heartbeat_thread = None
             raise
+        LOGGER.info(
+            "V2 session READY: esp32 uptime_ms=%s system_state=%s safety=%s",
+            status.uptime_ms,
+            status.system_state,
+            status.safety,
+        )
         return status
 
     def stop(self) -> None:
+        LOGGER.info("V2 session stopping")
         self._stop_heartbeat()
         try:
             self.client.close()

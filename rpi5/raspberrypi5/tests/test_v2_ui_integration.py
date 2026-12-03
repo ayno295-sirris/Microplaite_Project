@@ -1376,6 +1376,20 @@ def test_manual_pid_starts_at_the_selected_setpoint_after_status_poll(saved_targ
     window.close()
 
 
+def test_startup_with_saved_target_sends_no_heater_command() -> None:
+    QApplication.instance() or QApplication([])
+    PreferencesStore().save(UserPreferences(target_c=41.1))
+    controller, client, _ = _ready_controller()
+    client.calls.clear()
+
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    assert controller.state.target_c == 41.1
+    assert not any(call[0].startswith("heater") for call in client.calls)
+    window.close()
+
+
 def test_manual_setpoint_survives_stop_and_restart_after_status_poll() -> None:
     app = QApplication.instance() or QApplication([])
     controller, client, _ = _ready_controller()
