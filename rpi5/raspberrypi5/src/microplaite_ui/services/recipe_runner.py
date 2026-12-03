@@ -158,6 +158,10 @@ class RecipeRunner:
                 self._wait_reached = True
             self._condition.notify_all()
 
+    @property
+    def command_cancelled(self) -> bool:
+        return self._thread is threading.current_thread() and self._cancel_event.is_set()
+
     def snapshot(self) -> RecipeProgress:
         with self._condition:
             return replace(self._progress)

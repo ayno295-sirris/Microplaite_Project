@@ -176,6 +176,9 @@
    </item>
    <item>
     <layout class="QHBoxLayout" name="recipes_content_layout">
+     <property name="spacing">
+      <number>16</number>
+     </property>
      <item>
       <spacer name="recipes_content_left_spacer">
        <property name="orientation">
@@ -193,13 +196,13 @@
       <widget class="QFrame" name="recipes_card">
        <property name="minimumSize">
         <size>
-         <width>900</width>
+         <width>688</width>
          <height>430</height>
         </size>
        </property>
        <property name="maximumSize">
         <size>
-         <width>900</width>
+         <width>688</width>
          <height>430</height>
         </size>
        </property>
@@ -426,6 +429,65 @@
       </widget>
      </item>
      <item>
+      <widget class="QFrame" name="recipe_preview_card">
+       <property name="minimumSize">
+        <size>
+         <width>432</width>
+         <height>430</height>
+        </size>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>432</width>
+         <height>430</height>
+        </size>
+       </property>
+       <layout class="QVBoxLayout" name="recipe_preview_layout">
+        <property name="spacing">
+         <number>12</number>
+        </property>
+        <property name="leftMargin">
+         <number>24</number>
+        </property>
+        <property name="topMargin">
+         <number>20</number>
+        </property>
+        <property name="rightMargin">
+         <number>24</number>
+        </property>
+        <property name="bottomMargin">
+         <number>20</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="recipe_preview_caption">
+          <property name="font">
+           <font>
+            <pointsize>16</pointsize>
+            <bold>true</bold>
+           </font>
+          </property>
+          <property name="text">
+           <string>Recipe preview</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QPlainTextEdit" name="recipe_preview">
+          <property name="accessibleName">
+           <string>Recipe preview</string>
+          </property>
+          <property name="readOnly">
+           <bool>true</bool>
+          </property>
+          <property name="placeholderText">
+           <string>No steps to preview</string>
+          </property>
+         </widget>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
       <spacer name="recipes_content_right_spacer">
        <property name="orientation">
         <enum>Qt::Orientation::Horizontal</enum>
@@ -462,6 +524,7 @@
   <tabstop>recipe_combo</tabstop>
   <tabstop>recipe_start_button</tabstop>
   <tabstop>recipe_stop_button</tabstop>
+  <tabstop>recipe_preview</tabstop>
  </tabstops>
  <resources/>
  <connections/>

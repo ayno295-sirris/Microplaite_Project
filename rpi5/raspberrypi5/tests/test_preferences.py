@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 
 
@@ -38,6 +40,14 @@ def test_preferences_store_saves_and_loads_json(tmp_path) -> None:
     assert loaded.timelapse_infinite is True
     assert loaded.live_record_video is True
     assert loaded.video_storage_mode == "external"
+
+
+@pytest.mark.parametrize("value", ["null", "true", "NaN", "Infinity"])
+def test_preferences_use_default_for_unusable_temperature_target(tmp_path, value) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(f'{{"target_c": {value}}}', encoding="utf-8")
+
+    assert PreferencesStore(path).load().target_c == 41.0
 
 
 def test_preferences_store_validates_bad_values(tmp_path) -> None:

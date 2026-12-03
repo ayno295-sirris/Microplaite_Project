@@ -16,6 +16,7 @@ from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status
 from microplaite_ui.esp32.v2_session import SessionState
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
 from microplaite_ui.main import create_v2_ui_client
+from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 from microplaite_ui.services.recipe_runner import (
     RecipeExecutionError,
     RecipeRunState,
@@ -123,6 +124,16 @@ class RecordingV2Client:
 
 
 class RecordingSession:
+    loss_reason = ""
+
+    def mark_lost(self, reason: str) -> None:
+        if self.state is SessionState.READY:
+            self.loss_reason = reason
+            self.state = SessionState.LOST
+
+    def confirm_supervision(self) -> bool:
+        return self.state is SessionState.READY
+
     def __init__(self, client: RecordingV2Client) -> None:
         self.client = client
         self.state = SessionState.DISCONNECTED
@@ -1122,6 +1133,37 @@ def test_global_stop_cancels_recipe_before_sending_hardware_stop() -> None:
     assert client.calls == [("stop",)]
 
 
+@pytest.mark.parametrize("global_stop", [True, False])
+def test_stop_cancels_recipe_pid_enable_between_serial_commands(monkeypatch, global_stop) -> None:
+    controller, client, _ = _ready_controller()
+    before_enable = threading.Event()
+    release_recipe = threading.Event()
+    call_message = controller._call_message
+
+    def pause_before_enable(action, **kwargs):
+        if action == controller.client.pid_on:
+            before_enable.set()
+            assert release_recipe.wait(1.0)
+        return call_message(action, **kwargs)
+
+    monkeypatch.setattr(controller, "_call_message", pause_before_enable)
+    controller.start_recipe(_recipe(RecipeStep(RecipeAction.HEATER_PID_ON)))
+    try:
+        assert before_enable.wait(1.0)
+        if global_stop:
+            controller.stop()
+        else:
+            controller.stop_recipe()
+    finally:
+        release_recipe.set()
+        controller._recipe_runner.close()
+
+    assert controller.recipe_progress.state is RecipeRunState.STOPPED
+    assert client.calls[-1] == ("stop",)
+    assert ("heater_enable", "PID") not in client.calls
+    assert client.calls.count(("stop",)) == 1
+
+
 def test_connection_lost_interrupts_recipe_without_hardware_stop() -> None:
     controller, client, session = _ready_controller()
     client.calls.clear()
@@ -1313,6 +1355,51 @@ def test_v2_controller_routes_heating_pump_neopixel_and_global_stop() -> None:
     ]
 
 
+@pytest.mark.parametrize(("saved_target", "expected"), [(None, 41.0), (37.5, 37.5)])
+def test_manual_pid_starts_at_the_selected_setpoint_after_status_poll(saved_target, expected) -> None:
+    app = QApplication.instance() or QApplication([])
+    if saved_target is not None:
+        PreferencesStore().save(UserPreferences(target_c=saved_target))
+    controller, client, _ = _ready_controller()
+    client.status_value = _status(heater_mode="IDLE", heater_target_c=38.0)
+    window = MainWindow(controller)
+    window.timer.stop()
+    window._refresh()
+
+    assert window.home_setpoint.text() == f"{expected:.2f} °C"
+    client.calls.clear()
+    window.start_button.click()
+    app.processEvents()
+
+    assert client.calls[:2] == [("clear_error",), ("heater_set_target", expected)]
+    assert ("heater_enable", "PID") in client.calls
+    window.close()
+
+
+def test_manual_setpoint_survives_stop_and_restart_after_status_poll() -> None:
+    app = QApplication.instance() or QApplication([])
+    controller, client, _ = _ready_controller()
+    client.status_value = _status(heater_mode="IDLE", heater_target_c=37.5)
+    window = MainWindow(controller)
+    window.timer.stop()
+    window._refresh()
+
+    window.home_target_plus_button.click()
+    window.stop_button.click()
+    window._refresh()
+    window.close()
+    app.processEvents()
+
+    assert PreferencesStore().load().target_c == 41.1
+    next_controller, next_client, _ = _ready_controller()
+    next_client.status_value = _status(heater_mode="IDLE", heater_target_c=37.5)
+    restarted = MainWindow(next_controller)
+    restarted.timer.stop()
+    restarted._refresh()
+    assert restarted.home_setpoint.text() == "41.10 °C"
+    restarted.close()
+
+
 def test_v2_ui_client_forwards_optional_neopixel_keep_on() -> None:
     client = RecordingV2Client()
     session = RecordingSession(client)
@@ -1439,7 +1526,7 @@ def test_manual_neopixel_off_during_live_is_not_undone_by_render(monkeypatch) ->
     window = MainWindow(controller)
     window.timer.stop()
 
-    def fake_start_usb_camera(mode: str, require_qt_recorder: bool = False) -> bool:
+    def fake_start_usb_camera(mode: str, video=None) -> bool:
         window._camera_mode = mode
         return True
 
@@ -1447,6 +1534,7 @@ def test_manual_neopixel_off_during_live_is_not_undone_by_render(monkeypatch) ->
     client.calls.clear()
 
     window._start_live_video()
+    window._camera_status_changed("ready", "")
     window.camera_neopixel_off_button.click()
     window._render()
     app.processEvents()
@@ -1524,7 +1612,8 @@ def test_lost_or_fault_disables_activation_but_keeps_stop_available(
     window.stop_button.click()
     app.processEvents()
 
-    assert client.calls[-1] == ("stop",)
+    assert client.calls[0] == ("stop",)
+    assert client.calls.count(("stop",)) == 1
     assert not any(call[0] in {"heater_enable", "pump_start", "pump_prime"} for call in client.calls)
 
 

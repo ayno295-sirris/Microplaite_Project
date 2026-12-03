@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from enum import Enum
 
 from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Status
@@ -18,6 +19,8 @@ class SessionState(Enum):
 
 
 class V2Session:
+    SUPERVISION_TIMEOUT_S = 2.0
+
     def __init__(
         self,
         client: V2Client,
@@ -29,6 +32,8 @@ class V2Session:
         self.heartbeat_period_s = float(heartbeat_period_s)
         self.last_status: V2Status | None = None
         self._state = SessionState.DISCONNECTED
+        self.loss_reason = ""
+        self._supervision_deadline = 0.0
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
@@ -36,7 +41,32 @@ class V2Session:
     @property
     def state(self) -> SessionState:
         with self._state_lock:
+            self._expire_supervision_locked(time.monotonic())
             return self._state
+
+    def confirm_supervision(self) -> bool:
+        """Extend the heartbeat window when the UI consumes a STATUS reply."""
+        with self._state_lock:
+            now = time.monotonic()
+            self._expire_supervision_locked(now)
+            if self._state is not SessionState.READY:
+                return False
+            self._supervision_deadline = now + self.SUPERVISION_TIMEOUT_S
+            return True
+
+    def mark_lost(self, reason: str) -> None:
+        with self._state_lock:
+            if self._state is SessionState.READY:
+                self._mark_lost_locked(reason)
+
+    def _expire_supervision_locked(self, now: float) -> None:
+        if self._state is SessionState.READY and now >= self._supervision_deadline:
+            self._mark_lost_locked("ESP32 supervision timed out")
+
+    def _mark_lost_locked(self, reason: str) -> None:
+        self.loss_reason = reason
+        self._state = SessionState.LOST
+        self._stop_event.set()
 
     @property
     def heartbeat_running(self) -> bool:
@@ -68,6 +98,8 @@ class V2Session:
             daemon=True,
         )
         with self._state_lock:
+            self._supervision_deadline = time.monotonic() + self.SUPERVISION_TIMEOUT_S
+            self.loss_reason = ""
             self._state = SessionState.READY
             self._heartbeat_thread = thread
         try:
@@ -88,15 +120,23 @@ class V2Session:
             self._set_state(SessionState.DISCONNECTED)
 
     def _heartbeat_loop(self) -> None:
-        while not self._stop_event.wait(self.heartbeat_period_s):
-            try:
-                self.client.heartbeat()
-            except (V2ClientError, V2TransportError):
-                self._stop_event.set()
-                with self._state_lock:
-                    self._state = SessionState.LOST
-                    self._heartbeat_thread = None
-                return
+        failure = None
+        try:
+            while not self._stop_event.wait(self.heartbeat_period_s):
+                self._check_heartbeat()
+                # Supervision can expire while the heartbeat waits for the UART lock.
+                self.client.heartbeat(before_write=self._check_heartbeat)
+        except (V2ClientError, V2TransportError) as exc:
+            failure = str(exc)
+        finally:
+            with self._state_lock:
+                if failure is not None and not self._stop_event.is_set():
+                    self._mark_lost_locked(failure)
+                self._heartbeat_thread = None
+
+    def _check_heartbeat(self) -> None:
+        if self.state is not SessionState.READY or self._stop_event.is_set():
+            raise V2ClientError("Heartbeat cancelled")
 
     def _stop_heartbeat(self) -> None:
         self._stop_event.set()

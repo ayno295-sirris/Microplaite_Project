@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState
 from microplaite_ui.esp32.parser import ParsedMessage
+from microplaite_ui.services import storage
 from microplaite_ui.services.recipe_runner import RecipeRunState
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
 
@@ -250,8 +253,8 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
 
     assert controller.logging_active is True
     assert window.logs_button.text() == "STOP LOGGING"
-    assert "Logging ON" in window.bottom_status.text()
-    assert "microplaite_2026-09-25_183045.csv" in window.bottom_status.text()
+    assert "Enregistrement sous" in window.bottom_status.text()
+    assert str(tmp_path / "microplaite_2026-09-25_183045.csv") in window.bottom_status.text()
 
     window.logs_button.click()
     app.processEvents()
@@ -259,6 +262,48 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
     assert controller.logging_active is False
     assert window.logs_button.text() == "START LOGGING"
     assert "Logging OFF" in window.bottom_status.text()
+
+
+def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from microplaite_ui.ui.main_window import MainWindow
+
+    usb_mount = tmp_path / "USB drive"
+    usb_mount.mkdir()
+    devices = json.dumps({"blockdevices": [
+        {"tran": "mmc", "mountpoints": [str(tmp_path)]},
+        {"tran": "usb", "mountpoints": [], "children": [{"mountpoints": [str(usb_mount)]}]},
+    ]})
+    mounts = {tmp_path}
+    monkeypatch.setattr(storage, "USB_MOUNT_ROOTS", (tmp_path.parent,))
+    monkeypatch.setattr(Path, "is_mount", lambda path: path in mounts)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, devices)
+    )
+
+    controller = AppController(StatusStreamClient())
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    window.logs_button.click()
+    app.processEvents()
+
+    assert "Pas de clé USB détectée" in window.bottom_status.text()
+    assert window.logs_button.text() == "START LOGGING"
+    assert controller.logging_path is None
+    assert list(tmp_path.rglob("*.csv")) == []
+
+    mounts.add(usb_mount)
+    window.logs_button.click()
+    app.processEvents()
+
+    path = controller.logging_path
+    assert path is not None and path.parent == usb_mount / "Microplaite" / "logs"
+    assert str(path) in window.bottom_status.text()
+    assert list(tmp_path.rglob("*.csv")) == [path]
+    window.logs_button.click()
 
 
 def test_recipe_wait_temperature_coexists_with_existing_status_csv_logging(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -52,6 +53,10 @@ def run_gui(
     if instance_lock is None:
         print("Microplaite Control is already running.", file=sys.stderr)
         return 2
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s",
+    )
     selected_client = client or create_v2_ui_client(port)
     controller = AppController(selected_client)
     if getattr(selected_client, "requires_active_session", False):

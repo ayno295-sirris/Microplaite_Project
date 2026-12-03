@@ -101,6 +101,16 @@ class PumpPeer:
 
 
 class PumpSession:
+    loss_reason = ""
+
+    def mark_lost(self, reason: str) -> None:
+        if self.state is SessionState.READY:
+            self.loss_reason = reason
+            self.state = SessionState.LOST
+
+    def confirm_supervision(self) -> bool:
+        return self.state is SessionState.READY
+
     def __init__(self, client: PumpPeer) -> None:
         self.client = client
         self.state = SessionState.DISCONNECTED
@@ -481,17 +491,20 @@ def test_ui_stop_invalidates_motion_before_its_camera_cleanup(pump, monkeypatch)
     app = QApplication.instance() or QApplication([])
     window = MainWindow(controller)
     window.timer.stop()
+    window._camera_mode = "live"
     generation = controller.pump_activation_generation
     observed = []
     monkeypatch.setattr(
-        window, "_stop_live_video",
-        lambda: observed.append(controller.pump_activation_generation != generation),
+        window._camera_process, "stop",
+        lambda: observed.append(controller.pump_activation_generation),
     )
 
-    window._stop()
+    window.stop_button.click()
     app.processEvents()
 
-    assert observed == [True]
+    assert len(observed) == 1
+    assert observed[0] != generation
+    assert window._camera_mode == "idle"
     window.close()
 
 

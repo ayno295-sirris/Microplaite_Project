@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -103,11 +104,13 @@ def _validated(raw: dict[str, Any]) -> UserPreferences:
 
 
 def _clamp_float(value: object, low: float, high: float, default: float, digits: int) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         number = float(value)
-    except (TypeError, ValueError):
-        number = default
-    return round(max(low, min(high, number)), digits)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return round(max(low, min(high, number)), digits) if math.isfinite(number) else default
 
 
 def _clamp_int(value: object, low: int, high: int, default: int) -> int:

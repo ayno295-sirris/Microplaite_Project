@@ -60,6 +60,13 @@ class V2UiClient(Esp32Client):
     def session_state(self) -> str:
         return self.session.state.value
 
+    @property
+    def session_loss_reason(self) -> str:
+        return self.session.loss_reason
+
+    def mark_session_lost(self, reason: str) -> None:
+        self.session.mark_lost(reason)
+
     def open_session(self) -> ParsedMessage:
         self._closing = False
         with self._poll_lock:
@@ -111,7 +118,7 @@ class V2UiClient(Esp32Client):
         return self._pump_command(lambda: self.client.pump_start(rpm, direction))
 
     def pump_stop(self) -> ParsedMessage:
-        return self._pump_command(self.client.pump_stop)
+        return self._pump_command(self.client.pump_stop, allow_failed_status=True)
 
     def pump_set_rpm(self, rpm: float, direction: str | None = None) -> ParsedMessage:
         return self._pump_command(lambda: self.client.pump_set_rpm(rpm, direction))
@@ -155,7 +162,7 @@ class V2UiClient(Esp32Client):
 
         if error is not None:
             raise Esp32ClientError(str(error)) from error
-        return [message] if message is not None else []
+        return [message] if message is not None and self.session.confirm_supervision() else []
 
     def close(self) -> None:
         self._closing = True
@@ -171,6 +178,7 @@ class V2UiClient(Esp32Client):
         except Exception as exc:  # noqa: BLE001 - preserve any worker failure for the UI thread
             with self._poll_lock:
                 self._poll_error = exc
+                self.session.mark_lost(str(exc))
                 self._poll_thread = None
             return
         with self._poll_lock:
@@ -190,12 +198,16 @@ class V2UiClient(Esp32Client):
 
         return self._run(command)
 
-    def _pump_command(self, action: Callable[[], V2Response]) -> ParsedMessage:
+    def _pump_command(
+        self, action: Callable[[], V2Response], *, allow_failed_status: bool = False
+    ) -> ParsedMessage:
         with self._poll_command_lock:
-            self._finish_pending_status()
+            error = self._finish_pending_status()
+            if error is not None and not allow_failed_status:
+                raise Esp32ClientError(str(error)) from error
             return self._command(action)
 
-    def _finish_pending_status(self) -> None:
+    def _finish_pending_status(self) -> Exception | None:
         with self._poll_lock:
             thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
@@ -204,8 +216,7 @@ class V2UiClient(Esp32Client):
             error = self._poll_error
             self._poll_error = None
             self._poll_message = None
-        if error is not None:
-            raise Esp32ClientError(str(error)) from error
+        return error
 
     @staticmethod
     def _run(action: Callable[[], ParsedMessage]) -> ParsedMessage:

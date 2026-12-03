@@ -119,12 +119,15 @@ L'application exige au moins 50 Mio libres.
 
 ## Logging CSV
 
-Le bouton de logging crée un fichier UTF-8 directement exploitable par Excel,
-LibreOffice ou pandas dans :
+Le bouton **Start Logging** enregistre automatiquement un fichier CSV UTF-8
+sur la clé USB, directement exploitable dans Excel, LibreOffice ou pandas.
+Voici le chemin utilisé par le Raspberry Pi avec la clé KINGSTON1.
 
 ```text
-~/MicroplaiteData/logs/microplaite_YYYY-MM-DD_HHMMSS.csv
+/media/nayo/KINGSTON1/Microplaite/logs/microplaite_YYYY-MM-DD_HHMMSS.csv
 ```
+
+Si aucune clé USB n'est montée, l'interface affiche « Pas de clé USB détectée ».
 
 Une ligne est écrite pour chaque STATUS V2 déjà reçu; aucune seconde boucle STATUS
 n'est créée. Arrêter le logging avant de retirer un support. LOST et la fermeture

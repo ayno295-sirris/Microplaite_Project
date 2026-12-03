@@ -110,10 +110,10 @@ class AppController:
             return self.state
         return self.state
 
-    def start_pid(self) -> AppState:
+    def start_pid(self, *, target_c: float | None = None) -> AppState:
         if not self._activation_allowed():
             return self._reject_activation()
-        target = self.state.target_c
+        target = self.state.target_c if target_c is None else target_c
         for action in (
             self.client.clear_error,
             lambda: self.client.set_target(target),
@@ -122,8 +122,7 @@ class AppController:
             self.client.pid_on,
             self.client.status,
         ):
-            self._call(action)
-            if not self.state.connected or self.state.last_error:
+            if self._call_message(action) is None or not self.state.connected or self.state.last_error:
                 break
         return self.state
 
@@ -637,7 +636,7 @@ class AppController:
         try:
             path = self._status_logger.start()
         except OSError as exc:
-            self.logging_error = f"Logging unavailable: {exc}"
+            self.logging_error = f"Enregistrement impossible. {exc}"
             self.logs.append(self.logging_error)
             return None
         self.logging_error = ""
@@ -829,6 +828,8 @@ class AppController:
         self._check_recipe_command_result()
 
     def _check_recipe_command_result(self) -> None:
+        if self._recipe_runner.command_cancelled:
+            return
         if (
             not self.state.connected
             or self.state.session_state != "READY"
@@ -848,15 +849,19 @@ class AppController:
 
     def _send_recipe_global_stop(self) -> None:
         self._cancel_pump_automation()
-        self._call(self.client.stop)
+        self._call_message(self.client.stop, allow_cancelled_recipe=True)
 
     def _call(self, action: Callable[[], ParsedMessage]) -> AppState:
         self._call_message(action)
         return self.state
 
-    def _call_message(self, action: Callable[[], ParsedMessage]) -> ParsedMessage | None:
+    def _call_message(
+        self, action: Callable[[], ParsedMessage], *, allow_cancelled_recipe: bool = False
+    ) -> ParsedMessage | None:
         try:
             with self._client_lock:
+                if not allow_cancelled_recipe and self._recipe_runner.command_cancelled:
+                    return None
                 message = action()
                 self.state.connected = True
                 self._apply(message)
@@ -881,9 +886,13 @@ class AppController:
         state_changed = self.state.session_state != str(session_state)
         self.state.session_state = str(session_state)
         if session_state == "LOST" and (state_changed or self.state.connected):
-            self._mark_connection_lost("V2 session LOST")
+            reason = getattr(self.client, "session_loss_reason", "")
+            self._mark_connection_lost(reason or "V2 session LOST")
 
     def _mark_connection_lost(self, message: str) -> None:
+        mark_session_lost = getattr(self.client, "mark_session_lost", None)
+        if callable(mark_session_lost):
+            mark_session_lost(message)
         self._cancel_pump_automation()
         self.state.pump.readback = None
         self.state.pump.direction = None

@@ -182,8 +182,8 @@ class V2Client:
     def sync(self) -> V2Response:
         return self.send_request("SYNC")
 
-    def heartbeat(self) -> V2Response:
-        return self.send_request("HEARTBEAT")
+    def heartbeat(self, *, before_write: Callable[[], None] | None = None) -> V2Response:
+        return self._exchange("HEARTBEAT", {}, expected_type="OK", before_write=before_write)
 
     def status(self) -> V2Status:
         response = self._exchange("STATUS", {}, expected_type="STATUS")
@@ -254,12 +254,16 @@ class V2Client:
         command: str,
         fields: Mapping[str, Any],
         expected_type: str,
+        *,
+        before_write: Callable[[], None] | None = None,
     ) -> V2Response:
         with self._request_lock:
             if not self.transport.is_open:
                 raise V2TransportError("TRANSPORT_NOT_OPEN: call client.open() explicitly")
             request_id = self._take_request_id()
             encoded = self._serialize_request(request_id, command, fields)
+            if before_write is not None:
+                before_write()
             self.transport.write(encoded + b"\n")
             return self._read_correlated_response(request_id, expected_type)
 

@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from microplaite_ui.core.controller import AppController
+from microplaite_ui.esp32 import v2_session
 from microplaite_ui.esp32.v2_client import V2Client
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
 from microplaite_ui.esp32.v2_transport import V2TransportError
+from microplaite_ui.esp32.v2_ui_client import V2UiClient
 
 
 class SessionTransport:
@@ -19,6 +23,8 @@ class SessionTransport:
         self.writes: list[bytes] = []
         self.heartbeat_failure = heartbeat_failure
         self.heartbeat_attempted = threading.Event()
+        self.drop_status = False
+        self.status_dropped = threading.Event()
 
     @property
     def commands(self) -> list[str]:
@@ -47,6 +53,9 @@ class SessionTransport:
             if self.heartbeat_failure == "protocol":
                 return _response(request["id"], command, version=3)
         if command == "STATUS":
+            if self.drop_status:
+                self.status_dropped.set()
+                return None
             return _status_response(request["id"])
         return _response(request["id"], command)
 
@@ -209,3 +218,128 @@ def test_stop_ends_heartbeat_and_closes_without_hardware_stop() -> None:
     assert transport.is_open is False
     assert transport.close_count == 1
     assert "STOP" not in transport.commands
+
+
+@pytest.mark.parametrize("poll_failure_seen", [False, True])
+def test_pump_stop_is_sent_even_when_status_failed(poll_failure_seen: bool) -> None:
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=10.0)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    try:
+        transport.drop_status = True
+        controller.poll_serial()
+        assert transport.status_dropped.wait(0.5)
+        if poll_failure_seen:
+            assert _wait_for_state(session, SessionState.LOST)
+            controller.poll_serial()
+            assert not controller.state.connected
+
+        controller.stop_pump()
+
+        assert "PUMP_STOP" in transport.commands
+        assert session.state is SessionState.LOST
+    finally:
+        controller.shutdown()
+
+
+def test_failed_status_stops_heartbeat_without_waiting_for_the_next_ui_poll() -> None:
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    try:
+        assert _wait_for_heartbeat_count(transport, expected=1)
+        transport.drop_status = True
+        controller.poll_serial()
+
+        assert _wait_for_state(session, SessionState.LOST)
+        previous_commands = transport.commands
+        time.sleep(0.05)
+        assert transport.commands == previous_commands
+        controller.poll_serial()
+        assert controller.state.session_state == "LOST"
+        assert controller.state.connected is False
+
+        transport.drop_status = False
+        controller.reconnect()
+        assert session.state is SessionState.READY
+        assert transport.commands.count("SYNC") == 2
+        assert _wait_for_heartbeat_count(
+            transport, expected=previous_commands.count("HEARTBEAT") + 1
+        )
+    finally:
+        controller.shutdown()
+
+
+def test_unconsumed_status_does_not_keep_heartbeat_alive(monkeypatch) -> None:
+    monkeypatch.setattr(V2Session, "SUPERVISION_TIMEOUT_S", 0.1)
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    try:
+        assert _wait_for_heartbeat_count(transport, expected=1)
+        controller.poll_serial()
+
+        # The status worker can receive a reply while the UI is stuck.
+        assert _wait_for_state(session, SessionState.LOST)
+        assert transport.commands.count("STATUS") == 2
+        previous_commands = transport.commands
+        time.sleep(0.05)
+        assert transport.commands == previous_commands
+    finally:
+        controller.shutdown()
+
+
+def test_consumed_status_renews_supervision(monkeypatch) -> None:
+    now = SimpleNamespace(seconds=0.0)
+    monkeypatch.setattr(v2_session, "time", SimpleNamespace(monotonic=lambda: now.seconds))
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    try:
+        now.seconds = 1.5
+        deadline = time.monotonic() + 0.5
+        while controller.logs.count("V2 STATUS") < 2 and time.monotonic() < deadline:
+            controller.poll_serial()
+            time.sleep(0.005)
+        assert controller.logs.count("V2 STATUS") >= 2
+
+        now.seconds = 2.5
+        assert session.state is SessionState.READY
+        assert _wait_for_heartbeat_count(transport, expected=2)
+    finally:
+        controller.shutdown()
+
+
+def test_heartbeat_waiting_for_uart_is_cancelled_when_supervision_expires(monkeypatch) -> None:
+    now = SimpleNamespace(seconds=0.0)
+    monkeypatch.setattr(v2_session, "time", SimpleNamespace(monotonic=lambda: now.seconds))
+    transport = SessionTransport()
+    client = V2Client(transport)
+    session = V2Session(client, heartbeat_period_s=0.02)
+    heartbeat_entered = threading.Event()
+    heartbeat = client.heartbeat
+
+    def observe_heartbeat(**kwargs):
+        heartbeat_entered.set()
+        return heartbeat(**kwargs)
+
+    monkeypatch.setattr(client, "heartbeat", observe_heartbeat)
+    try:
+        session.open()
+        worker = session._heartbeat_thread
+        assert worker is not None
+        with client._request_lock:
+            assert heartbeat_entered.wait(0.5)
+            previous_commands = transport.commands
+            now.seconds = 2.5
+
+        worker.join(timeout=0.5)
+        assert not worker.is_alive()
+        assert session.state is SessionState.LOST
+        assert transport.commands == previous_commands
+    finally:
+        session.stop()
