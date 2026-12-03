@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 
 from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
 from microplaite_ui.esp32.parser import ParsedMessage
-from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status
+from microplaite_ui.esp32.v2_client import V2ClientError, V2Esp32Error, V2Response, V2Status
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
+
+LOGGER = logging.getLogger(__name__)
 
 _STATUS_FIELDS = (
     "uptime_ms",
@@ -175,6 +178,13 @@ class V2UiClient(Esp32Client):
     def _poll_status(self) -> None:
         try:
             message = self._status_message(self.client.status())
+        except V2ClientError as exc:
+            # One lost STATUS reply is tolerated: session supervision still declares
+            # LOST when no STATUS is consumed within SUPERVISION_TIMEOUT_S.
+            LOGGER.warning("STATUS poll failed, retrying: %s", exc)
+            with self._poll_lock:
+                self._poll_thread = None
+            return
         except Exception as exc:  # noqa: BLE001 - preserve any worker failure for the UI thread
             with self._poll_lock:
                 self._poll_error = exc

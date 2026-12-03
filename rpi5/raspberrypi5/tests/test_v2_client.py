@@ -197,6 +197,34 @@ def test_ignores_legacy_non_json_lines_until_correlated_json_arrives() -> None:
     assert len(transport.read_timeouts) == 5
 
 
+def test_skips_non_utf8_noise_before_matching_response() -> None:
+    transport = MemoryTransport(
+        [b"\xff\xfe boot noise\n", b'{"v":2,"id":10,"type":"OK","cmd":"PING"}\n']
+    )
+    client = V2Client(transport, initial_request_id=10)
+    client.open()
+
+    assert client.ping().request_id == 10
+
+
+def test_heartbeat_timeout_bounds_uart_lock_wait() -> None:
+    transport = MemoryTransport([b'{"v":2,"id":10,"type":"OK","cmd":"HEARTBEAT"}\n'])
+    client = V2Client(transport, initial_request_id=10)
+    client.open()
+
+    with client._request_lock:
+        with pytest.raises(V2TimeoutError, match="UART busy"):
+            client.heartbeat(timeout_s=0.05)
+    assert transport.writes == []
+
+    assert client.heartbeat(timeout_s=0.2).request_id == 10
+    assert transport.read_timeouts[0] <= 0.2
+
+
+def test_default_timeout_is_1_5_s() -> None:
+    assert V2Client(MemoryTransport()).timeout_s == 1.5
+
+
 def test_rejects_malformed_json_object() -> None:
     transport = MemoryTransport([b'{"v":2,"id":10,}\n'])
     client = V2Client(transport, initial_request_id=10)

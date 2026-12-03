@@ -152,7 +152,7 @@ class V2Client:
     def __init__(
         self,
         transport: V2Transport,
-        timeout_s: float = 1.0,
+        timeout_s: float = 1.5,
         initial_request_id: int = 1,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -182,8 +182,19 @@ class V2Client:
     def sync(self) -> V2Response:
         return self.send_request("SYNC")
 
-    def heartbeat(self, *, before_write: Callable[[], None] | None = None) -> V2Response:
-        return self._exchange("HEARTBEAT", {}, expected_type="OK", before_write=before_write)
+    def heartbeat(
+        self,
+        *,
+        before_write: Callable[[], None] | None = None,
+        timeout_s: float | None = None,
+    ) -> V2Response:
+        return self._exchange(
+            "HEARTBEAT",
+            {},
+            expected_type="OK",
+            before_write=before_write,
+            timeout_s=timeout_s,
+        )
 
     def status(self) -> V2Status:
         response = self._exchange("STATUS", {}, expected_type="STATUS")
@@ -256,8 +267,18 @@ class V2Client:
         expected_type: str,
         *,
         before_write: Callable[[], None] | None = None,
+        timeout_s: float | None = None,
     ) -> V2Response:
-        with self._request_lock:
+        # timeout_s, when given, bounds the whole exchange including the UART lock wait.
+        if timeout_s is None:
+            self._request_lock.acquire()
+            read_timeout_s = self.timeout_s
+        else:
+            deadline = self._clock() + timeout_s
+            if not self._request_lock.acquire(timeout=max(0.0, timeout_s)):
+                raise V2TimeoutError(f"UART busy: {command} not sent within {timeout_s:.2f} s")
+            read_timeout_s = deadline - self._clock()
+        try:
             if not self.transport.is_open:
                 raise V2TransportError("TRANSPORT_NOT_OPEN: call client.open() explicitly")
             request_id = self._take_request_id()
@@ -265,7 +286,9 @@ class V2Client:
             if before_write is not None:
                 before_write()
             self.transport.write(encoded + b"\n")
-            return self._read_correlated_response(request_id, expected_type)
+            return self._read_correlated_response(request_id, expected_type, read_timeout_s)
+        finally:
+            self._request_lock.release()
 
     def _take_request_id(self) -> int:
         request_id = self._next_request_id
@@ -305,8 +328,10 @@ class V2Client:
             )
         return encoded
 
-    def _read_correlated_response(self, request_id: int, expected_type: str) -> V2Response:
-        deadline = self._clock() + self.timeout_s
+    def _read_correlated_response(
+        self, request_id: int, expected_type: str, timeout_s: float
+    ) -> V2Response:
+        deadline = self._clock() + timeout_s
         while True:
             remaining = deadline - self._clock()
             if remaining <= 0:
@@ -341,11 +366,9 @@ class V2Client:
             )
         try:
             text = content.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise V2ProtocolError(
-                ProtocolErrorKind.MALFORMED_JSON,
-                "Response is not valid UTF-8",
-            ) from exc
+        except UnicodeDecodeError:
+            # Line noise or ESP32 boot ROM output: not a V2 reply, keep waiting.
+            return None
         if not text.lstrip().startswith("{"):
             return None
         try:

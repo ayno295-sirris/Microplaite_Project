@@ -51,6 +51,9 @@ class SerialV2Transport:
         except Exception as exc:
             self._serial = None
             raise V2TransportError(f"Unable to open serial port {self.port}: {exc}") from exc
+        # Terminate any partial line left in the ESP32 receive buffer; the firmware
+        # ignores empty lines, so the first real request is never concatenated.
+        self.write(b"\n")
 
     def close(self) -> None:
         serial_port = self._serial

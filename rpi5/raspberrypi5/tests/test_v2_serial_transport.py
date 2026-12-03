@@ -60,11 +60,21 @@ def test_serial_transport_opens_writes_reads_and_closes() -> None:
 
     kwargs, serial = created[0]
     assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 1.0}
-    assert serial.writes == [b'{"v":2}\n']
-    assert serial.flush_count == 1
+    assert serial.writes == [b"\n", b'{"v":2}\n']
+    assert serial.flush_count == 2
     assert serial.timeout == 1.0
     assert line == b'{"v":2}\r\n'
     assert transport.is_open is False
+
+
+def test_open_terminates_partial_line_before_first_request() -> None:
+    serial = FakeSerial([], timeout=1.0)
+    transport = SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial)
+
+    transport.open()
+
+    assert serial.writes == [b"\n"]
+    assert serial.flush_count == 1
 
 
 def test_serial_transport_wraps_open_error() -> None:
@@ -108,7 +118,7 @@ def test_transport_failure_requires_explicit_reopen(operation) -> None:
 
     class FailingSerial(FakeSerial):
         def write(self, data):
-            if operation == "write":
+            if operation == "write" and data != b"\n":
                 raise OSError("disconnected")
             return super().write(data)
 
