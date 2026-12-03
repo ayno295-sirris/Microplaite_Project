@@ -187,6 +187,7 @@ class V2Client:
         *,
         before_write: Callable[[], None] | None = None,
         timeout_s: float | None = None,
+        reply_timeout_s: float | None = None,
     ) -> V2Response:
         return self._exchange(
             "HEARTBEAT",
@@ -194,6 +195,7 @@ class V2Client:
             expected_type="OK",
             before_write=before_write,
             timeout_s=timeout_s,
+            reply_timeout_s=reply_timeout_s,
         )
 
     def status(self) -> V2Status:
@@ -268,8 +270,10 @@ class V2Client:
         *,
         before_write: Callable[[], None] | None = None,
         timeout_s: float | None = None,
+        reply_timeout_s: float | None = None,
     ) -> V2Response:
         # Heartbeat spends its budget waiting for the lock, writing and reading.
+        # reply_timeout_s further limits the wait for the reply, counted from the write.
         if timeout_s is None:
             self._request_lock.acquire()
             deadline = self._clock() + self.timeout_s
@@ -288,6 +292,8 @@ class V2Client:
             if remaining <= 0:
                 raise V2TimeoutError(f"Timed out before writing {command}")
             self.transport.write(encoded + b"\n", timeout_s=remaining)
+            if reply_timeout_s is not None:
+                deadline = min(deadline, self._clock() + reply_timeout_s)
             return self._read_correlated_response(request_id, expected_type, deadline)
         finally:
             self._request_lock.release()

@@ -25,6 +25,9 @@ class V2Session:
     # LOST at the latest 2.5 s after the last acknowledged HEARTBEAT, before the
     # ESP32 itself stops all outputs (3 s without HEARTBEAT).
     HEARTBEAT_LOSS_S = 2.5
+    # The ESP32 acknowledges HEARTBEAT in 90-170 ms (bench trace 2026-12-03). A
+    # short reply timeout plus an immediate retry recovers one lost reply in time.
+    HEARTBEAT_REPLY_TIMEOUT_S = 0.75
 
     def __init__(
         self,
@@ -152,24 +155,31 @@ class V2Session:
 
     def _heartbeat_loop(self) -> None:
         failure = None
+        failures = 0
         try:
             # Never sleep or block past the loss deadline, so LOST is declared on time.
+            # The first retry after a failure goes out at once, later ones each period.
             while not self._stop_event.wait(
-                min(self.heartbeat_period_s, self._time_to_loss())
+                0.0 if failures == 1 else min(self.heartbeat_period_s, self._time_to_loss())
             ):
                 self._check_heartbeat()
                 try:
                     # Supervision can expire while the heartbeat waits for the UART lock.
+                    # Only the loss deadline bounds that wait: a slow STATUS ahead of
+                    # the heartbeat must not eat its reply time.
                     self.client.heartbeat(
                         before_write=self._check_heartbeat,
-                        timeout_s=min(self.client.timeout_s, self._time_to_loss()),
+                        timeout_s=self._time_to_loss(),
+                        reply_timeout_s=self.HEARTBEAT_REPLY_TIMEOUT_S,
                     )
                     with self._state_lock:
                         self._heartbeat_deadline = time.monotonic() + self.HEARTBEAT_LOSS_S
+                    failures = 0
                 except V2ClientError as exc:
                     # A lost or corrupted reply is retried until the loss deadline;
                     # transport errors (V2TransportError) are fatal immediately.
                     self._check_heartbeat()
+                    failures += 1
                     LOGGER.warning("Heartbeat failed, retrying: %s", exc)
         except (V2ClientError, V2TransportError) as exc:
             failure = str(exc)

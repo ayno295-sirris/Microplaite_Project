@@ -25,6 +25,9 @@ class SessionTransport:
         self.heartbeat_attempted = threading.Event()
         self.drop_status = False
         self.status_dropped = threading.Event()
+        self.reply_delay_s: dict[str, float] = {}
+        self.drop_replies: dict[str, int] = {}
+        self.dropped: list[str] = []
 
     @property
     def commands(self) -> list[str]:
@@ -44,6 +47,16 @@ class SessionTransport:
     def read_line(self, timeout_s: float) -> bytes | None:
         request = json.loads(self.writes[-1])
         command = request["cmd"]
+        if self.drop_replies.get(command, 0) > 0:
+            self.drop_replies[command] -= 1
+            self.dropped.append(command)
+            time.sleep(timeout_s)  # The lost reply never arrives.
+            return None
+        delay = self.reply_delay_s.get(command, 0.0)
+        if delay > timeout_s:
+            time.sleep(timeout_s)
+            return None
+        time.sleep(delay)
         if command == "HEARTBEAT":
             self.heartbeat_attempted.set()
             if self.heartbeat_failure == "timeout":
@@ -443,3 +456,49 @@ def test_loss_deadline_holds_while_the_uart_is_busy(monkeypatch) -> None:
         assert session.loss_reason.startswith("No HEARTBEAT")
     finally:
         session.stop()
+
+
+# Reply latencies measured on the bench ESP32 (validation-013 trace, 2026-12-03).
+BENCH_REPLY_DELAY_S = {"PING": 0.1, "STATUS": 0.28, "SYNC": 0.165, "HEARTBEAT": 0.165}
+
+
+def _assert_ready_after_one_lost_reply(monkeypatch, drop_command: str) -> None:
+    monkeypatch.setattr(V2Session, "SUPERVISION_TIMEOUT_S", 10.0)
+    transport = SessionTransport()
+    transport.reply_delay_s = dict(BENCH_REPLY_DELAY_S)
+    client = V2Client(transport)
+    session = V2Session(client)
+    stop = threading.Event()
+
+    def poll_status() -> None:  # Like the UI: STATUS competes for the UART.
+        while not stop.is_set():
+            try:
+                client.status()
+            except Exception:  # noqa: BLE001 - the dropped STATUS times out
+                pass
+            stop.wait(0.02)
+
+    poller = threading.Thread(target=poll_status, daemon=True)
+    try:
+        session.open()
+        poller.start()
+        assert _wait_for_heartbeat_count(transport, expected=2, timeout_s=3.0)
+        sent = transport.commands.count("HEARTBEAT")
+        transport.drop_replies[drop_command] = 1
+        assert _wait_for_heartbeat_count(transport, expected=sent + 4, timeout_s=6.0)
+
+        assert transport.dropped == [drop_command]
+        assert session.loss_reason == ""
+        assert session.state is SessionState.READY
+    finally:
+        stop.set()
+        poller.join(timeout=2.0)
+        session.stop()
+
+
+def test_one_lost_heartbeat_reply_is_recovered_with_bench_timings(monkeypatch) -> None:
+    _assert_ready_after_one_lost_reply(monkeypatch, "HEARTBEAT")
+
+
+def test_lost_status_reply_does_not_starve_the_heartbeat(monkeypatch) -> None:
+    _assert_ready_after_one_lost_reply(monkeypatch, "STATUS")
