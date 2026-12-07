@@ -76,6 +76,7 @@ class AppController:
         self._link_restored_at: datetime | None = None
         self._run_marker = run_marker
         self._restart_alarm = ""
+        self._storage_alarm = ""
 
     def open_connection(self) -> AppState:
         self._cancel_pump_automation()
@@ -128,7 +129,7 @@ class AppController:
 
     @property
     def alarms(self) -> list[str]:
-        return [alarm for alarm in (self._restart_alarm, self.link_alarm) if alarm]
+        return [alarm for alarm in (self._restart_alarm, self.link_alarm, self._storage_alarm) if alarm]
 
     def _write_run_marker(self) -> None:
         if self._run_marker is not None:
@@ -243,6 +244,7 @@ class AppController:
 
     def _acknowledge_alarms(self) -> None:
         self._restart_alarm = ""
+        self._storage_alarm = ""
         if self._link_restored_at is not None:
             self._link_lost_at = None
             self._link_restored_at = None
@@ -831,8 +833,37 @@ class AppController:
         self.logging_error = ""
         LOGGER.info("CSV logging started: %s", path)
         self.logs.append(f"Logging started: {path}")
+        reason = getattr(self._status_logger, "fallback_reason", "")
+        if reason:
+            self._raise_storage_alarm(reason)
         self._write_run_marker()
         return path
+
+    def _raise_storage_alarm(self, reason: str) -> None:
+        self._storage_alarm = (
+            f"CSV logging on the SD card since {datetime.now():%Y-%m-%d %H:%M:%S}: {reason}"
+        )
+        LOGGER.warning("%s", self._storage_alarm)
+        self.logs.append(self._storage_alarm)
+
+    def _move_logging_to_sd_card(self, error: OSError) -> bool:
+        """Keep logging after a USB write failure; False if that is impossible."""
+        if not getattr(self._status_logger, "on_usb", False):
+            return False
+        try:
+            self._status_logger.stop()
+        except OSError as exc:
+            LOGGER.warning("CSV close on USB failed: %s", exc)
+        reason = f"USB write failed: {error}"
+        try:
+            path = self._status_logger.start_fallback(reason)
+            self._status_logger.write_status(self.state)
+        except OSError as exc:
+            LOGGER.warning("CSV fallback to the SD card failed: %s", exc)
+            return False
+        self.logs.append(f"Logging continues on the SD card: {path}")
+        self._raise_storage_alarm(reason)
+        return True
 
     def stop_logging(self) -> None:
         was_active = self._status_logger.active
@@ -1187,10 +1218,11 @@ class AppController:
             try:
                 self._status_logger.write_status(self.state)
             except OSError as exc:
-                self.logging_error = f"Logging stopped after write failure: {exc}"
-                LOGGER.warning("CSV write failed, logging stopped: %s", exc)
-                self.logs.append(self.logging_error)
-                self.stop_logging()
+                if not self._move_logging_to_sd_card(exc):
+                    self.logging_error = f"Logging stopped after write failure: {exc}"
+                    LOGGER.warning("CSV write failed, logging stopped: %s", exc)
+                    self.logs.append(self.logging_error)
+                    self.stop_logging()
         self.state.last_message = message.error or message.raw or "OK"
         for line in message.lines or [self.state.last_message]:
             if line:

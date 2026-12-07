@@ -74,6 +74,12 @@ class StatusStreamClient:
     def close(self) -> None:
         self.closed = True
 
+    def clear_error(self) -> ParsedMessage:
+        return ParsedMessage(ok=True, raw="V2 CLEAR_ERROR")
+
+    def status(self) -> ParsedMessage:
+        return ParsedMessage(ok=True, raw="V2 STATUS")
+
 
 def test_start_creates_named_csv_with_expected_header(tmp_path) -> None:
     logger = _logger(tmp_path)
@@ -266,13 +272,15 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
     assert "Logging OFF" in window.bottom_status.text()
 
 
-def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, monkeypatch) -> None:
+def test_logging_falls_back_to_sd_card_without_usb_and_uses_usb_once_inserted(tmp_path, monkeypatch) -> None:
     from PySide6.QtWidgets import QApplication
 
+    from microplaite_ui.services.status_csv_logger import StatusCsvLogger
     from microplaite_ui.ui.main_window import MainWindow
 
     usb_mount = tmp_path / "USB drive"
     usb_mount.mkdir()
+    sd_logs = tmp_path / "sd" / "logs"
     devices = json.dumps({"blockdevices": [
         {"tran": "mmc", "mountpoints": [str(tmp_path)]},
         {"tran": "usb", "mountpoints": [], "children": [{"mountpoints": [str(usb_mount)]}]},
@@ -284,7 +292,7 @@ def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, mo
         subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, devices)
     )
 
-    controller = AppController(StatusStreamClient())
+    controller = AppController(StatusStreamClient(), status_logger=StatusCsvLogger(fallback_dir=sd_logs))
     app = QApplication.instance() or QApplication([])
     window = MainWindow(controller)
     window.timer.stop()
@@ -292,10 +300,13 @@ def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, mo
     window.logs_button.click()
     app.processEvents()
 
+    path = controller.logging_path
+    assert path is not None and path.parent == sd_logs
+    assert window.logs_button.text() == "STOP LOGGING"
+    assert "CSV logging on the SD card since " in window.bottom_status.text()
     assert "Pas de clé USB détectée" in window.bottom_status.text()
-    assert window.logs_button.text() == "START LOGGING"
-    assert controller.logging_path is None
-    assert list(tmp_path.rglob("*.csv")) == []
+    window.logs_button.click()
+    controller.clear_error()
 
     mounts.add(usb_mount)
     window.logs_button.click()
@@ -304,8 +315,51 @@ def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, mo
     path = controller.logging_path
     assert path is not None and path.parent == usb_mount / "Microplaite" / "logs"
     assert str(path) in window.bottom_status.text()
-    assert list(tmp_path.rglob("*.csv")) == [path]
+    assert "SD card" not in window.bottom_status.text()
     window.logs_button.click()
+
+
+def test_usb_write_failure_moves_logging_to_sd_card_until_acknowledged(tmp_path) -> None:
+    from microplaite_ui.services.status_csv_logger import StatusCsvLogger
+
+    usb_logs = tmp_path / "usb"
+    sd_logs = tmp_path / "sd"
+    usb_logs.mkdir()
+    logger = StatusCsvLogger(fallback_dir=sd_logs, now=lambda: datetime(2026, 9, 25, 18, 30, 45, tzinfo=UTC))
+    logger._start_on_usb = lambda: logger._start_in(usb_logs, usb_logs)
+    client = StatusStreamClient()
+    controller = AppController(client, status_logger=logger)
+    controller.state.connected = True
+    status = ParsedMessage(
+        ok=True, is_status=True, raw="V2 STATUS",
+        fields={"uptime_ms": 1000, "temp_c": 24.5, "temperature_valid": True},
+    )
+    controller.start_logging()
+    assert logger.on_usb is True
+
+    real_write = logger.write_status
+
+    def failing_write(state):
+        if logger.on_usb:
+            raise OSError("[Errno 5] Input/output error")
+        real_write(state)
+
+    logger.write_status = failing_write
+    client.available = [status]
+    controller.poll_serial()
+
+    assert controller.logging_active is True
+    assert logger.on_usb is False
+    assert controller.logging_path.parent == sd_logs
+    assert controller.alarms[-1].startswith("CSV logging on the SD card since ")
+    assert controller.alarms[-1].endswith("USB write failed: [Errno 5] Input/output error")
+
+    controller.clear_error()
+    assert not any("SD card" in alarm for alarm in controller.alarms)
+    sd_path = controller.logging_path
+    controller.stop_logging()
+    with sd_path.open(newline="", encoding="utf-8") as csv_file:
+        assert [row["esp32_uptime_ms"] for row in csv.DictReader(csv_file)] == ["1000"]
 
 
 def test_recipe_wait_temperature_coexists_with_existing_status_csv_logging(

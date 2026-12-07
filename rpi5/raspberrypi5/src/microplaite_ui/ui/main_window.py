@@ -245,6 +245,7 @@ class MainWindow(QMainWindow):
         self._camera_process.frame_ready.connect(self._receive_camera_preview)
         self._camera_process.status_changed.connect(self._camera_status_changed)
         self._camera_process.video_saved.connect(self._video_saved)
+        self._camera_process.video_stopped.connect(self._video_stopped)
         self._camera_mode = "idle"
         self._camera_image = QImage()
         self._camera_preview_key = None
@@ -258,6 +259,7 @@ class MainWindow(QMainWindow):
         self._last_picture_image = QImage()
         self._last_picture_path = ""
         self._last_video_path = ""
+        self._video_notice = ""
         self._camera_image_lock = threading.Lock()
         self._timelapse_notice = ""
         self._maintenance_dialog: QDialog | None = None
@@ -1633,6 +1635,12 @@ class MainWindow(QMainWindow):
         self.controller.logs.append(f"Video saved: {path}")
         self._render_video_status()
 
+    def _video_stopped(self, detail: str) -> None:
+        # Recording ended (disk space); the live preview keeps running.
+        self._video_notice = detail
+        self.controller.logs.append(detail)
+        self._render_video_status()
+
     def _paint_camera_image(self) -> None:
         badge, message, dashboard, tooltip = self._dashboard_camera_content()
         image = self._preview_image()
@@ -1803,6 +1811,7 @@ class MainWindow(QMainWindow):
             try:
                 files.extend(base.glob("test_capture_*.jpg"))
                 files.extend(base.glob("timelapse_*/img_*.jpg"))
+                files.extend(base.glob("timelapse_*/*h/img_*.jpg"))
             except OSError:
                 continue
         if not files:
@@ -2195,6 +2204,7 @@ class MainWindow(QMainWindow):
                 self._render()
                 return
         self._timelapse_notice = ""
+        self._video_notice = ""
         self._live_light_started = False
         if self._start_usb_camera("live", video_destination):
             self.timelapse_service.set_live_running(True)
@@ -2672,6 +2682,8 @@ class MainWindow(QMainWindow):
     def _render_video_status(self) -> None:
         if self._camera_mode == "live" and self._camera_notice:
             text = self._camera_notice
+        elif self._video_notice:
+            text = self._video_notice
         elif self._camera_process.state == "recording" and self._camera_mode == "live":
             text = "Video: recording"
         elif self._last_video_path:
