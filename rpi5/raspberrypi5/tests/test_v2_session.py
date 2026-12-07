@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from microplaite_ui.core.controller import AppController
-from microplaite_ui.esp32 import v2_session
-from microplaite_ui.esp32.v2_client import V2Client
+from microplaite_ui.esp32 import v2_session, v2_ui_client
+from microplaite_ui.esp32.v2_client import V2Client, V2TimeoutError
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
 from microplaite_ui.esp32.v2_transport import V2TransportError
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
@@ -30,6 +30,9 @@ class SessionTransport:
         self.dropped: list[str] = []
         self.synced = False
         self.session_dropped = False
+        # Seconds a reply blocks regardless of the read timeout (a stuck driver call).
+        self.stuck_s: dict[str, float] = {}
+        self.stuck = threading.Event()
 
     @property
     def commands(self) -> list[str]:
@@ -50,6 +53,10 @@ class SessionTransport:
     def read_line(self, timeout_s: float) -> bytes | None:
         request = json.loads(self.writes[-1])
         command = request["cmd"]
+        if self.stuck_s.get(command):
+            self.stuck.set()
+            time.sleep(self.stuck_s.pop(command))
+            return None
         if self.drop_replies.get(command, 0) > 0:
             self.drop_replies[command] -= 1
             self.dropped.append(command)
@@ -577,3 +584,55 @@ def test_status_without_active_session_marks_the_pi_session_lost() -> None:
         assert controller.state.connected is False
     finally:
         controller.shutdown()
+
+
+def test_request_waiting_for_a_busy_uart_gives_up_after_its_timeout() -> None:
+    transport = SessionTransport()
+    client = V2Client(transport, timeout_s=0.1)
+    client.open()
+    client._request_lock.acquire()  # another request holds the UART
+    try:
+        started = time.monotonic()
+        with pytest.raises(V2TimeoutError, match="UART busy: PING not sent within 0.10 s"):
+            client.ping()
+        assert time.monotonic() - started < 0.5
+    finally:
+        client._request_lock.release()
+
+
+def test_stop_does_not_wait_forever_for_a_stuck_heartbeat(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(V2Session, "THREAD_JOIN_TIMEOUT_S", 0.2)
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    session.open()
+    transport.stuck_s["HEARTBEAT"] = 1.0
+    assert transport.stuck.wait(1.0)
+
+    started = time.monotonic()
+    with caplog.at_level("ERROR"):
+        session.stop()
+
+    assert time.monotonic() - started < 0.6
+    assert "Heartbeat thread still running 0.2 s after stop" in caplog.text
+    assert session.state is SessionState.DISCONNECTED
+
+
+def test_close_and_pump_commands_do_not_wait_forever_for_a_stuck_status_poll(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(v2_ui_client, "POLL_JOIN_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(V2Session, "THREAD_JOIN_TIMEOUT_S", 0.2)  # heartbeat queued behind the stuck STATUS
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    client = V2UiClient(session)
+    client.open_session()
+    transport.stuck_s["STATUS"] = 1.0
+    client.read_available()  # starts the background STATUS poll
+    assert transport.stuck.wait(1.0)
+
+    started = time.monotonic()
+    with caplog.at_level("ERROR"):
+        error = client._finish_pending_status()
+        client.close()
+
+    assert isinstance(error, V2TimeoutError)
+    assert time.monotonic() - started < 1.0
+    assert caplog.text.count("STATUS poll thread still running after 0.2 s") == 2

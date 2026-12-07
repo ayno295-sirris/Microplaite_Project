@@ -28,6 +28,9 @@ class V2Session:
     # The ESP32 acknowledges HEARTBEAT in 90-170 ms (bench trace 2026-12-03). A
     # short reply timeout plus an immediate retry recovers one lost reply in time.
     HEARTBEAT_REPLY_TIMEOUT_S = 0.75
+    # The heartbeat thread never waits past the loss deadline (2.5 s); this bound
+    # only guards against a thread stuck in a driver call.
+    THREAD_JOIN_TIMEOUT_S = 3.0
 
     def __init__(
         self,
@@ -207,7 +210,12 @@ class V2Session:
         with self._state_lock:
             thread = self._heartbeat_thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            thread.join(self.THREAD_JOIN_TIMEOUT_S)
+            if thread.is_alive():
+                LOGGER.error(
+                    "Heartbeat thread still running %.1f s after stop; closing the port anyway",
+                    self.THREAD_JOIN_TIMEOUT_S,
+                )
         with self._state_lock:
             if self._heartbeat_thread is thread:
                 self._heartbeat_thread = None
