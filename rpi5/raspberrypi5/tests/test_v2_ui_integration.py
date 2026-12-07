@@ -1935,7 +1935,7 @@ def test_lost_session_reconnects_automatically_without_resuming_outputs(tmp_path
     client.calls.clear()
 
     assert _poll_until(controller, lambda: controller.state.connected)
-    assert session.stop_calls == 1
+    assert session.stop_calls == 0  # the serial port is kept open
     assert session.open_calls == 2
     assert controller.state.session_state == "READY"
     assert controller.state.heater_mode == "IDLE"
@@ -2082,7 +2082,7 @@ def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
 
     assert _poll_until(controller, lambda: controller.state.session_state == "READY")
     window._render()
-    assert session.stop_calls == 1
+    assert session.stop_calls == 0  # the serial port is kept open
     assert session.open_calls == 2
     assert controller.state.connected is True
     assert controller.state.session_state == "READY"

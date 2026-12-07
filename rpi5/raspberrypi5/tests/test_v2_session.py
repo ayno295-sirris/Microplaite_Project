@@ -19,6 +19,7 @@ class SessionTransport:
     def __init__(self, heartbeat_failure: str | None = None) -> None:
         self.is_open = False
         self.open_count = 0
+        self.resync_count = 0
         self.close_count = 0
         self.writes: list[bytes] = []
         self.heartbeat_failure = heartbeat_failure
@@ -39,6 +40,9 @@ class SessionTransport:
         return [json.loads(write)["cmd"] for write in self.writes]
 
     def open(self) -> None:
+        if self.is_open:  # SerialV2Transport only resynchronizes an open port.
+            self.resync_count += 1
+            return
         self.is_open = True
         self.open_count += 1
         self.synced = False
@@ -75,6 +79,7 @@ class SessionTransport:
                 time.sleep(timeout_s)  # A real UART read waits for its whole timeout.
                 return None
             if self.heartbeat_failure == "transport":
+                self.is_open = False  # SerialV2Transport closes the port on an I/O error.
                 raise V2TransportError("USB disconnected")
             if self.heartbeat_failure == "protocol":
                 return _response(request["id"], command, version=3)
@@ -280,8 +285,67 @@ def test_explicit_open_recovers_lost_session_with_new_sync(monkeypatch) -> None:
         session.open()
 
         assert session.state is SessionState.READY
-        assert transport.open_count == 2
+        # The port still works: it is kept open (a CP2102N close blocks 5 s).
+        assert (transport.open_count, transport.resync_count, transport.close_count) == (1, 1, 0)
         assert transport.commands.count("SYNC") == 2
+    finally:
+        session.stop()
+
+
+def test_failed_open_on_a_kept_port_closes_it_for_the_next_attempt(monkeypatch) -> None:
+    monkeypatch.setattr(V2Session, "HEARTBEAT_LOSS_S", 0.1)
+    transport = SessionTransport(heartbeat_failure="timeout")
+    session = V2Session(V2Client(transport, timeout_s=0.05), heartbeat_period_s=0.01)
+
+    try:
+        session.open()
+        assert _wait_for_state(session, SessionState.LOST)
+        transport.heartbeat_failure = None
+        transport.drop_replies["PING"] = 1
+
+        with pytest.raises(V2TimeoutError):
+            session.open()
+        assert (transport.resync_count, transport.close_count, transport.is_open) == (1, 1, False)
+
+        session.open()
+        assert session.state is SessionState.READY
+        assert transport.open_count == 2
+    finally:
+        session.stop()
+
+
+def test_open_after_a_transport_error_reopens_the_port(monkeypatch) -> None:
+    monkeypatch.setattr(V2Session, "HEARTBEAT_LOSS_S", 0.1)
+    transport = SessionTransport(heartbeat_failure="transport")
+    session = V2Session(V2Client(transport, timeout_s=0.05), heartbeat_period_s=0.01)
+
+    try:
+        session.open()
+        assert _wait_for_state(session, SessionState.LOST)
+        transport.heartbeat_failure = None
+
+        session.open()
+
+        assert session.state is SessionState.READY
+        assert (transport.open_count, transport.resync_count) == (2, 0)
+    finally:
+        session.stop()
+
+
+def test_open_closes_the_port_held_by_a_stuck_heartbeat(monkeypatch) -> None:
+    monkeypatch.setattr(V2Session, "THREAD_JOIN_TIMEOUT_S", 0.2)
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    session.open()
+    transport.stuck_s["HEARTBEAT"] = 0.5
+    assert transport.stuck.wait(1.0)
+    session.mark_lost("test")
+
+    try:
+        session.open()
+
+        assert session.state is SessionState.READY
+        assert (transport.close_count, transport.open_count) == (1, 2)
     finally:
         session.stop()
 
@@ -373,6 +437,7 @@ def test_persistent_status_failure_stops_heartbeat_without_waiting_for_the_next_
         controller.reconnect()
         assert session.state is SessionState.READY
         assert transport.commands.count("SYNC") == 2
+        assert (transport.close_count, transport.resync_count) == (0, 1)
         assert _wait_for_heartbeat_count(
             transport, expected=previous_commands.count("HEARTBEAT") + 1
         )
@@ -636,3 +701,18 @@ def test_close_and_pump_commands_do_not_wait_forever_for_a_stuck_status_poll(mon
     assert isinstance(error, V2TimeoutError)
     assert time.monotonic() - started < 1.0
     assert caplog.text.count("STATUS poll thread still running after 0.2 s") == 2
+
+
+def test_reconnect_while_ready_restarts_on_a_fresh_port() -> None:
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    client = V2UiClient(session)
+    client.open_session()
+
+    try:
+        client.reconnect_session()
+
+        assert session.state is SessionState.READY
+        assert (transport.close_count, transport.open_count) == (1, 2)
+    finally:
+        client.close()

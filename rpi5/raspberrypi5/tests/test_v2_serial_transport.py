@@ -268,3 +268,25 @@ def test_reads_take_every_waiting_byte_at_once() -> None:
 
     assert transport.read_line(1.0) == line
     assert sizes == [len(line)]
+
+
+def test_open_on_an_open_port_drops_old_bytes_without_reopening() -> None:
+    created: list[FakeSerial] = []
+
+    def factory(**kwargs):
+        serial = FakeSerial([], float(kwargs["timeout"]))
+        created.append(serial)
+        return serial
+
+    transport = SerialV2Transport(port="/dev/test", serial_factory=factory)
+    transport.open()
+    created[0].responses.append(b'{"v":2,"id":7,"ty')  # reply cut by the old session
+    assert transport.read_line(0.02) is None  # kept in the line buffer
+
+    created[0].responses.append(b"\x00boot noise")
+    transport.open()
+    created[0].responses.append(b'{"v":2,"id":8}\n')
+
+    assert len(created) == 1 and created[0].is_open
+    assert created[0].writes == [b"\n", b"\n"]
+    assert transport.read_line(0.25) == b'{"v":2,"id":8}\n'

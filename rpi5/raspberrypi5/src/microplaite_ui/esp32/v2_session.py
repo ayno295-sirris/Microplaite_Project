@@ -105,9 +105,13 @@ class V2Session:
         previous_state = self.state
         if previous_state is SessionState.READY:
             raise RuntimeError("V2 session is already READY")
-        self._stop_heartbeat()
-        if previous_state is SessionState.LOST and self.client.is_open:
+        if not self._stop_heartbeat() and self.client.is_open:
+            # The stuck thread still holds the port: start again on a fresh one.
             self.client.close()
+        # After a loss the port is kept open unless a transport error closed it:
+        # open() then only resynchronizes the line. Closing a CP2102N port blocks
+        # 5 s in the kernel (cp210x purge request 0x12 times out, bench 2026-12-07).
+        reused_port = self.client.is_open
         try:
             self.client.open()
             self.client.ping()
@@ -116,6 +120,9 @@ class V2Session:
         except (V2ClientError, V2TransportError) as exc:
             LOGGER.warning("V2 session open failed: %s", exc)
             self._set_state(SessionState.LOST)
+            if reused_port and self.client.is_open:
+                # The kept port may be the fault: the next attempt opens a fresh one.
+                self.client.close()
             raise
 
         self.last_status = status
@@ -205,10 +212,12 @@ class V2Session:
         if self.state is not SessionState.READY or self._stop_event.is_set():
             raise V2ClientError("Heartbeat cancelled")
 
-    def _stop_heartbeat(self) -> None:
+    def _stop_heartbeat(self) -> bool:
+        """Return False when the heartbeat thread is still running after the bound."""
         self._stop_event.set()
         with self._state_lock:
             thread = self._heartbeat_thread
+        stopped = True
         if thread is not None and thread is not threading.current_thread():
             thread.join(self.THREAD_JOIN_TIMEOUT_S)
             if thread.is_alive():
@@ -216,9 +225,11 @@ class V2Session:
                     "Heartbeat thread still running %.1f s after stop; closing the port anyway",
                     self.THREAD_JOIN_TIMEOUT_S,
                 )
+                stopped = False
         with self._state_lock:
             if self._heartbeat_thread is thread:
                 self._heartbeat_thread = None
+        return stopped
 
     def _set_state(self, state: SessionState) -> None:
         with self._state_lock:

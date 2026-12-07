@@ -43,6 +43,7 @@ class SerialV2Transport:
 
     def open(self) -> None:
         if self.is_open:
+            self._resync()
             return
         try:
             factory = self._serial_factory
@@ -67,6 +68,19 @@ class SerialV2Transport:
             raise V2TransportError(f"Unable to open serial port {self.port}: {exc}") from exc
         # Terminate any partial line left in the ESP32 receive buffer; the firmware
         # ignores empty lines, so the first real request is never concatenated.
+        self.write(b"\n")
+
+    def _resync(self) -> None:
+        # Reopening a session on a port kept open: drop the bytes left from the
+        # old session (a cut reply, ESP32 boot output) so they cannot prefix the
+        # first new reply. Read and dropped here: no USB control request is sent.
+        serial_port = self._require_open()
+        try:
+            serial_port.read(serial_port.in_waiting)
+        except Exception as exc:
+            self._close_after_error()
+            raise V2TransportError(f"Serial read failed on {self.port}: {exc}") from exc
+        self._buffer.clear()
         self.write(b"\n")
 
     def close(self) -> None:

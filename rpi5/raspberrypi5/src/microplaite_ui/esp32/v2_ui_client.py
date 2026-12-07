@@ -94,7 +94,14 @@ class V2UiClient(Esp32Client):
 
     def reconnect_session(self) -> ParsedMessage:
         def reconnect() -> ParsedMessage:
-            self.close()
+            # Keep the serial port open: V2Session.open() reuses it after a loss
+            # unless a transport error already closed it.
+            self._closing = True
+            with self._poll_lock:
+                thread = self._poll_thread
+            poll_stopped = thread is None or self._join_poll(thread)
+            if not poll_stopped or self.session.state is SessionState.READY:
+                self.session.stop()
             return self.open_session()
 
         return self._run(reconnect)
