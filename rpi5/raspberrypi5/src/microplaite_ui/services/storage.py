@@ -18,6 +18,7 @@ MIN_FREE_BYTES = 50 * 1024 * 1024
 ROOTFS_RESERVE_BYTES = 5 * 1024**3
 INTERNAL_TIMELAPSE_STORAGE = Path.home() / "Microplaite" / "timelapse"
 INTERNAL_VIDEO_STORAGE = Path.home() / "Microplaite" / "video"
+INTERNAL_CSV_STORAGE = Path.home() / "Microplaite" / "logs"
 USB_MOUNT_ROOTS = (Path("/media"), Path("/mnt"), Path("/run/media"))
 MOUNT_INFO = Path("/proc/self/mountinfo")
 
