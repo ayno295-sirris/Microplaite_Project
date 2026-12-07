@@ -33,6 +33,10 @@ class FakeSerial(io.RawIOBase):
     def flush(self) -> None:
         self.flush_count += 1
 
+    @property
+    def in_waiting(self) -> int:
+        return len(self.responses[0]) if self.responses else 0
+
     def read(self, size: int) -> bytes:
         if not self.responses:
             return b""
@@ -61,10 +65,11 @@ def test_serial_transport_opens_writes_reads_and_closes() -> None:
     transport.close()
 
     kwargs, serial = created[0]
-    assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 1.0, "write_timeout": 1.0}
+    # No dtr/rts arguments: forcing them low on open resets the ESP32 (audit 014).
+    assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 0.05, "write_timeout": 1.0}
     assert serial.writes == [b"\n", b'{"v":2}\n']
     assert serial.flush_count == 0
-    assert serial.timeout == 1.0
+    assert serial.timeout == 0.05
     assert line == b'{"v":2}\r\n'
     assert transport.is_open is False
 
@@ -95,11 +100,11 @@ def test_slow_serial_response_obeys_global_deadline(monkeypatch) -> None:
                         raising=False)
 
     class SlowSerial(FakeSerial):
+        in_waiting = 0
+
         def read(self, size):
-            now[0] += min(0.02, self.timeout)
-            if self.timeout < 0.02:
-                return b""
-            return super().read(size)
+            now[0] += 0.02  # one byte every 20 ms
+            return super().read(1)
 
     serial = SlowSerial([b'{"v":2,"id":1,"type":"OK"}\n'], timeout=1.0)
     transport = SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial)
@@ -111,7 +116,7 @@ def test_slow_serial_response_obeys_global_deadline(monkeypatch) -> None:
 
     assert now[0] == pytest.approx(0.1)
     assert serial.responses  # The full response was not consumed beyond the deadline.
-    assert serial.timeout == 1.0
+    assert serial.timeout == 1.0  # The port timeout is never changed per read (no tcsetattr).
 
 
 @pytest.mark.parametrize("operation", ["write", "read"])
@@ -213,7 +218,7 @@ def test_heartbeat_read_uses_only_time_left_after_writing(monkeypatch) -> None:
             now[0] += self.timeout
             return b""
 
-    serial = SlowWriteSerial([], timeout=1.0)
+    serial = SlowWriteSerial([], timeout=v2_serial_transport.READ_POLL_S)
     client = V2Client(
         SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial),
         clock=lambda: now[0],
@@ -223,5 +228,65 @@ def test_heartbeat_read_uses_only_time_left_after_writing(monkeypatch) -> None:
     with pytest.raises(V2TimeoutError):
         client.heartbeat(timeout_s=0.1)
 
-    assert now[0] == pytest.approx(0.1)
+    # The read stops at most one poll period (50 ms) after the deadline.
+    assert 0.1 <= now[0] <= 0.1 + v2_serial_transport.READ_POLL_S
     assert serial.flush_count == 0
+
+
+def test_line_split_across_reads_and_a_deadline_is_not_lost(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(v2_serial_transport, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class SlowChunkSerial(FakeSerial):
+        def read(self, size):
+            now[0] += 0.06
+            return super().read(size)
+
+    serial = SlowChunkSerial([b'{"v":2,"id":1,', b'"type":"OK"}\n{"v":2,"id":2,"type":"OK"}\n'], timeout=0.05)
+    transport = SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial)
+    transport.open()
+
+    assert transport.read_line(0.05) is None  # deadline reached with half a line received
+    assert transport.read_line(1.0) == b'{"v":2,"id":1,"type":"OK"}\n'
+    assert transport.read_line(1.0) == b'{"v":2,"id":2,"type":"OK"}\n'
+    transport.close()
+    assert transport._buffer == bytearray()
+
+
+def test_reads_take_every_waiting_byte_at_once() -> None:
+    sizes: list[int] = []
+
+    class CountingSerial(FakeSerial):
+        def read(self, size):
+            sizes.append(size)
+            return super().read(size)
+
+    line = b'{"v":2,"id":1,"type":"STATUS","data":{"temp_c":24.5}}\n'
+    serial = CountingSerial([line], timeout=0.05)
+    transport = SerialV2Transport(port="/dev/test", serial_factory=lambda **kwargs: serial)
+    transport.open()
+
+    assert transport.read_line(1.0) == line
+    assert sizes == [len(line)]
+
+
+def test_open_on_an_open_port_drops_old_bytes_without_reopening() -> None:
+    created: list[FakeSerial] = []
+
+    def factory(**kwargs):
+        serial = FakeSerial([], float(kwargs["timeout"]))
+        created.append(serial)
+        return serial
+
+    transport = SerialV2Transport(port="/dev/test", serial_factory=factory)
+    transport.open()
+    created[0].responses.append(b'{"v":2,"id":7,"ty')  # reply cut by the old session
+    assert transport.read_line(0.02) is None  # kept in the line buffer
+
+    created[0].responses.append(b"\x00boot noise")
+    transport.open()
+    created[0].responses.append(b'{"v":2,"id":8}\n')
+
+    assert len(created) == 1 and created[0].is_open
+    assert created[0].writes == [b"\n", b"\n"]
+    assert transport.read_line(0.25) == b'{"v":2,"id":8}\n'

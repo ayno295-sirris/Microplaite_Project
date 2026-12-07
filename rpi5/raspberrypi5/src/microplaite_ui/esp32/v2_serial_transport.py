@@ -12,6 +12,10 @@ from microplaite_ui.esp32.v2_transport import V2TransportError
 
 DEFAULT_OPEN_TIMEOUT_S = 1.0
 DEFAULT_MAX_LINE_BYTES = 4096
+# Fixed read timeout: a read returns as soon as a byte arrives, so this only
+# bounds how far read_line() can overshoot its deadline. Changing pyserial's
+# timeout reconfigures the port (tcsetattr), so it is never changed per read.
+READ_POLL_S = 0.05
 
 
 class SerialV2Transport:
@@ -29,6 +33,9 @@ class SerialV2Transport:
         self.max_line_bytes = max_line_bytes
         self._serial_factory = serial_factory
         self._serial: Any | None = None
+        # Bytes received but not yet returned. A line cut by a read deadline is
+        # completed by the next read instead of being lost.
+        self._buffer = bytearray()
 
     @property
     def is_open(self) -> bool:
@@ -36,6 +43,7 @@ class SerialV2Transport:
 
     def open(self) -> None:
         if self.is_open:
+            self._resync()
             return
         try:
             factory = self._serial_factory
@@ -43,12 +51,18 @@ class SerialV2Transport:
                 import serial
 
                 factory = serial.Serial
+            # Keep pyserial's default DTR/RTS handling. Linux raises both lines
+            # together on open, which the ESP32 auto-reset circuit ignores.
+            # Setting dtr=rts=False makes pyserial drop them one after the other,
+            # and that RTS-only moment resets the ESP32 (bench test 2026-12-07,
+            # audit 014): a reset clears the firmware fault latch.
             self._serial = factory(
                 port=self.port,
                 baudrate=self.baudrate,
-                timeout=self.open_timeout_s,
+                timeout=READ_POLL_S,
                 write_timeout=self.open_timeout_s,
             )
+            self._buffer.clear()
         except Exception as exc:
             self._serial = None
             raise V2TransportError(f"Unable to open serial port {self.port}: {exc}") from exc
@@ -56,9 +70,23 @@ class SerialV2Transport:
         # ignores empty lines, so the first real request is never concatenated.
         self.write(b"\n")
 
+    def _resync(self) -> None:
+        # Reopening a session on a port kept open: drop the bytes left from the
+        # old session (a cut reply, ESP32 boot output) so they cannot prefix the
+        # first new reply. Read and dropped here: no USB control request is sent.
+        serial_port = self._require_open()
+        try:
+            serial_port.read(serial_port.in_waiting)
+        except Exception as exc:
+            self._close_after_error()
+            raise V2TransportError(f"Serial read failed on {self.port}: {exc}") from exc
+        self._buffer.clear()
+        self.write(b"\n")
+
     def close(self) -> None:
         serial_port = self._serial
         self._serial = None
+        self._buffer.clear()
         if serial_port is None:
             return
         try:
@@ -82,29 +110,30 @@ class SerialV2Transport:
 
     def read_line(self, timeout_s: float) -> bytes | None:
         serial_port = self._require_open()
-        previous_timeout = serial_port.timeout
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
         try:
-            deadline = time.monotonic() + max(0.0, float(timeout_s))
-            line = bytearray()
-            # Bound every byte read; pyserial.readline() can restart its timeout per byte.
-            while len(line) < self.max_line_bytes + 2:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            while True:
+                line = self._take_line()
+                if line is not None:
+                    return line
+                if time.monotonic() >= deadline:
                     return None
-                serial_port.timeout = remaining
-                chunk = serial_port.read(1)
-                if not chunk or time.monotonic() >= deadline:
-                    return None
-                line.extend(chunk)
-                if chunk == b"\n":
-                    break
-            return bytes(line)
+                # Take every byte already received in one call; wait for one otherwise.
+                self._buffer.extend(serial_port.read(max(1, serial_port.in_waiting)))
         except Exception as exc:
             self._close_after_error()
             raise V2TransportError(f"Serial read failed on {self.port}: {exc}") from exc
-        finally:
-            if self._serial is serial_port:
-                serial_port.timeout = previous_timeout
+
+    def _take_line(self) -> bytes | None:
+        end = self._buffer.find(b"\n")
+        limit = self.max_line_bytes + 2
+        if end < 0 and len(self._buffer) < limit:
+            return None
+        # An over-long line is returned as is; V2Client rejects it.
+        size = end + 1 if 0 <= end < limit else limit
+        line = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return line
 
     def _require_open(self) -> Any:
         if not self.is_open:

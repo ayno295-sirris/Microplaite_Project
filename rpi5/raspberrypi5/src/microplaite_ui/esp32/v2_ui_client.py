@@ -8,10 +8,19 @@ from collections.abc import Callable
 
 from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
 from microplaite_ui.esp32.parser import ParsedMessage
-from microplaite_ui.esp32.v2_client import V2ClientError, V2Esp32Error, V2Response, V2Status
+from microplaite_ui.esp32.v2_client import (
+    V2ClientError,
+    V2Esp32Error,
+    V2Response,
+    V2Status,
+    V2TimeoutError,
+)
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
 
 LOGGER = logging.getLogger(__name__)
+# A STATUS poll ends within its lock wait and reply deadline (2 x 1.5 s); this
+# bound only guards against a thread stuck in a driver call.
+POLL_JOIN_TIMEOUT_S = 3.5
 
 _STATUS_FIELDS = (
     "uptime_ms",
@@ -85,7 +94,14 @@ class V2UiClient(Esp32Client):
 
     def reconnect_session(self) -> ParsedMessage:
         def reconnect() -> ParsedMessage:
-            self.close()
+            # Keep the serial port open: V2Session.open() reuses it after a loss
+            # unless a transport error already closed it.
+            self._closing = True
+            with self._poll_lock:
+                thread = self._poll_thread
+            poll_stopped = thread is None or self._join_poll(thread)
+            if not poll_stopped or self.session.state is SessionState.READY:
+                self.session.stop()
             return self.open_session()
 
         return self._run(reconnect)
@@ -176,6 +192,13 @@ class V2UiClient(Esp32Client):
         if not self._is_newer(message):
             LOGGER.debug("Dropped STATUS poll reply older than the last delivered STATUS")
             return []
+        if message.fields.get("session_active") is False:
+            # The ESP32 dropped the session (e.g. HEARTBEATs starved by other traffic)
+            # while this side still counted it READY.
+            self.session.mark_lost(
+                f"ESP32 STATUS reports no active session (comm_state={message.fields.get('comm_state')})"
+            )
+            return []
         return [self._delivered(message)]
 
     def _is_newer(self, message: ParsedMessage) -> bool:
@@ -197,8 +220,15 @@ class V2UiClient(Esp32Client):
         with self._poll_lock:
             thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            self._join_poll(thread)
         self.session.stop()
+
+    def _join_poll(self, thread: threading.Thread) -> bool:
+        thread.join(POLL_JOIN_TIMEOUT_S)
+        if thread.is_alive():
+            LOGGER.error("STATUS poll thread still running after %.1f s", POLL_JOIN_TIMEOUT_S)
+            return False
+        return True
 
     def _poll_status(self) -> None:
         try:
@@ -246,7 +276,8 @@ class V2UiClient(Esp32Client):
         with self._poll_lock:
             thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            if not self._join_poll(thread):
+                return V2TimeoutError("STATUS poll still running")
         with self._poll_lock:
             error = self._poll_error
             self._poll_error = None
