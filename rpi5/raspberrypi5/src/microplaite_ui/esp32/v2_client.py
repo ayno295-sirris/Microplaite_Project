@@ -88,6 +88,10 @@ class V2Status:
     neopixel_brightness: int | None = None
     neopixel_keep_on: bool | None = None
     neopixel_auto_off_supported: bool | None = None
+    thermal_test_mode: bool | None = None
+    max_target_c: float | None = None
+    warning_temp_c: float | None = None
+    emergency_cutoff_c: float | None = None
 
     @property
     def confirmed_pump_running(self) -> bool | None:
@@ -145,6 +149,10 @@ class V2Status:
                 payload,
                 "neopixel_auto_off_supported",
             ),
+            thermal_test_mode=_optional_bool(payload, "thermal_test_mode"),
+            max_target_c=_optional_number(payload, "max_target_c"),
+            warning_temp_c=_optional_number(payload, "warning_temp_c"),
+            emergency_cutoff_c=_optional_number(payload, "emergency_cutoff_c"),
         )
 
 
@@ -152,7 +160,7 @@ class V2Client:
     def __init__(
         self,
         transport: V2Transport,
-        timeout_s: float = 1.0,
+        timeout_s: float = 1.5,
         initial_request_id: int = 1,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -182,8 +190,21 @@ class V2Client:
     def sync(self) -> V2Response:
         return self.send_request("SYNC")
 
-    def heartbeat(self) -> V2Response:
-        return self.send_request("HEARTBEAT")
+    def heartbeat(
+        self,
+        *,
+        before_write: Callable[[], None] | None = None,
+        timeout_s: float | None = None,
+        reply_timeout_s: float | None = None,
+    ) -> V2Response:
+        return self._exchange(
+            "HEARTBEAT",
+            {},
+            expected_type="OK",
+            before_write=before_write,
+            timeout_s=timeout_s,
+            reply_timeout_s=reply_timeout_s,
+        )
 
     def status(self) -> V2Status:
         response = self._exchange("STATUS", {}, expected_type="STATUS")
@@ -254,14 +275,36 @@ class V2Client:
         command: str,
         fields: Mapping[str, Any],
         expected_type: str,
+        *,
+        before_write: Callable[[], None] | None = None,
+        timeout_s: float | None = None,
+        reply_timeout_s: float | None = None,
     ) -> V2Response:
-        with self._request_lock:
+        # Heartbeat spends its budget waiting for the lock, writing and reading.
+        # reply_timeout_s further limits the wait for the reply, counted from the write.
+        if timeout_s is None:
+            self._request_lock.acquire()
+            deadline = self._clock() + self.timeout_s
+        else:
+            deadline = self._clock() + timeout_s
+            if not self._request_lock.acquire(timeout=max(0.0, timeout_s)):
+                raise V2TimeoutError(f"UART busy: {command} not sent within {timeout_s:.2f} s")
+        try:
             if not self.transport.is_open:
                 raise V2TransportError("TRANSPORT_NOT_OPEN: call client.open() explicitly")
             request_id = self._take_request_id()
             encoded = self._serialize_request(request_id, command, fields)
-            self.transport.write(encoded + b"\n")
-            return self._read_correlated_response(request_id, expected_type)
+            if before_write is not None:
+                before_write()
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise V2TimeoutError(f"Timed out before writing {command}")
+            self.transport.write(encoded + b"\n", timeout_s=remaining)
+            if reply_timeout_s is not None:
+                deadline = min(deadline, self._clock() + reply_timeout_s)
+            return self._read_correlated_response(request_id, expected_type, deadline)
+        finally:
+            self._request_lock.release()
 
     def _take_request_id(self) -> int:
         request_id = self._next_request_id
@@ -301,8 +344,9 @@ class V2Client:
             )
         return encoded
 
-    def _read_correlated_response(self, request_id: int, expected_type: str) -> V2Response:
-        deadline = self._clock() + self.timeout_s
+    def _read_correlated_response(
+        self, request_id: int, expected_type: str, deadline: float
+    ) -> V2Response:
         while True:
             remaining = deadline - self._clock()
             if remaining <= 0:
@@ -337,11 +381,9 @@ class V2Client:
             )
         try:
             text = content.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise V2ProtocolError(
-                ProtocolErrorKind.MALFORMED_JSON,
-                "Response is not valid UTF-8",
-            ) from exc
+        except UnicodeDecodeError:
+            # Line noise or ESP32 boot ROM output: not a V2 reply, keep waiting.
+            return None
         if not text.lstrip().startswith("{"):
             return None
         try:

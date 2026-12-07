@@ -65,6 +65,10 @@ def test_recipes_form_builds_operator_controls(tmp_path: Path) -> None:
     assert page.findChild(QPushButton, "recipe_stop_button").text() == "STOP RECIPE"
     assert page.findChild(QPushButton, "recipes_global_stop_button").text() == "STOP"
     assert page.findChild(QPushButton, "recipes_back_button").text() == "BACK"
-    assert page.findChild(QFrame, "recipes_card").size().toTuple() == (900, 430)
+    controls = page.findChild(QFrame, "recipes_card")
+    preview = page.findChild(QFrame, "recipe_preview_card")
+    assert preview is not None
+    assert controls.geometry().right() < preview.geometry().left()
+    assert preview.geometry().right() < page.width()
 
     page.close()

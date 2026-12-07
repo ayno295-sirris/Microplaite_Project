@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState
 from microplaite_ui.esp32.parser import ParsedMessage
+from microplaite_ui.services import storage
 from microplaite_ui.services.recipe_runner import RecipeRunState
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
 
@@ -250,8 +255,8 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
 
     assert controller.logging_active is True
     assert window.logs_button.text() == "STOP LOGGING"
-    assert "Logging ON" in window.bottom_status.text()
-    assert "microplaite_2026-09-25_183045.csv" in window.bottom_status.text()
+    assert "Enregistrement sous" in window.bottom_status.text()
+    assert str(tmp_path / "microplaite_2026-09-25_183045.csv") in window.bottom_status.text()
 
     window.logs_button.click()
     app.processEvents()
@@ -259,6 +264,48 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
     assert controller.logging_active is False
     assert window.logs_button.text() == "START LOGGING"
     assert "Logging OFF" in window.bottom_status.text()
+
+
+def test_logging_requires_mounted_usb_and_can_retry_after_insertion(tmp_path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from microplaite_ui.ui.main_window import MainWindow
+
+    usb_mount = tmp_path / "USB drive"
+    usb_mount.mkdir()
+    devices = json.dumps({"blockdevices": [
+        {"tran": "mmc", "mountpoints": [str(tmp_path)]},
+        {"tran": "usb", "mountpoints": [], "children": [{"mountpoints": [str(usb_mount)]}]},
+    ]})
+    mounts = {tmp_path}
+    monkeypatch.setattr(storage, "USB_MOUNT_ROOTS", (tmp_path.parent,))
+    monkeypatch.setattr(Path, "is_mount", lambda path: path in mounts)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, devices)
+    )
+
+    controller = AppController(StatusStreamClient())
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    window.logs_button.click()
+    app.processEvents()
+
+    assert "Pas de clé USB détectée" in window.bottom_status.text()
+    assert window.logs_button.text() == "START LOGGING"
+    assert controller.logging_path is None
+    assert list(tmp_path.rglob("*.csv")) == []
+
+    mounts.add(usb_mount)
+    window.logs_button.click()
+    app.processEvents()
+
+    path = controller.logging_path
+    assert path is not None and path.parent == usb_mount / "Microplaite" / "logs"
+    assert str(path) in window.bottom_status.text()
+    assert list(tmp_path.rglob("*.csv")) == [path]
+    window.logs_button.click()
 
 
 def test_recipe_wait_temperature_coexists_with_existing_status_csv_logging(
@@ -321,3 +368,81 @@ def test_recipe_wait_temperature_coexists_with_existing_status_csv_logging(
     with path.open(newline="", encoding="utf-8") as csv_file:
         rows = list(csv.DictReader(csv_file))
     assert [row["esp32_uptime_ms"] for row in rows] == ["1000", "1200"]
+
+
+def _state(uptime_ms: int) -> AppState:
+    state = AppState()
+    state.uptime_ms = uptime_ms
+    return state
+
+
+class _BrokenFile:
+    def __init__(self, real) -> None:
+        self.real = real
+
+    def write(self, text: str) -> int:
+        raise OSError("USB write failed")
+
+    def flush(self) -> None:
+        self.real.flush()
+
+    def close(self) -> None:
+        self.real.close()
+
+
+def test_write_failure_in_writer_thread_is_raised_on_the_next_status(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from microplaite_ui.services import status_csv_logger as module
+
+    logger = _logger(tmp_path)
+    started = threading.Event()
+    original_write_rows = module.StatusCsvLogger._write_rows
+
+    def broken_write_rows(self, csv_file, writer, rows):
+        started.set()
+        broken = _BrokenFile(csv_file)
+        original_write_rows(self, broken, csv.DictWriter(broken, fieldnames=EXPECTED_COLUMNS), rows)
+
+    monkeypatch.setattr(module.StatusCsvLogger, "_write_rows", broken_write_rows)
+    logger.start()
+    assert started.wait(2)
+    logger.write_status(_state(1))
+    deadline = time.monotonic() + 2
+    while logger._thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    with pytest.raises(OSError, match="USB write failed"):
+        logger.write_status(_state(2))
+    logger.stop()
+    assert logger.active is False
+
+
+def test_stalled_storage_never_blocks_the_caller(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from microplaite_ui.services import status_csv_logger as module
+
+    monkeypatch.setattr(module, "WRITE_QUEUE_ROWS", 2)
+    monkeypatch.setattr(module, "STOP_JOIN_TIMEOUT_S", 0.1)
+    release = threading.Event()
+    original_write_rows = module.StatusCsvLogger._write_rows
+
+    def stalled_write_rows(self, csv_file, writer, rows):
+        release.wait(5)
+        original_write_rows(self, csv_file, writer, rows)
+
+    monkeypatch.setattr(module.StatusCsvLogger, "_write_rows", stalled_write_rows)
+    logger = _logger(tmp_path)
+    path = logger.start()
+
+    started = time.monotonic()
+    logger.write_status(_state(1))
+    logger.write_status(_state(2))
+    with pytest.raises(OSError, match="CSV writes stalled"):
+        logger.write_status(_state(3))
+    logger.stop()
+
+    assert time.monotonic() - started < 0.5
+    release.set()
+    assert path.exists()

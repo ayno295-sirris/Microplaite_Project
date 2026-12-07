@@ -43,7 +43,8 @@ QLabel#caption {
 }
 
 QLabel#captionLarge,
-QLabel#recipe_selection_caption {
+QLabel#recipe_selection_caption,
+QLabel#recipe_preview_caption {
     color: #4d5e73;
     font-size: 20px;
 }
@@ -140,6 +141,7 @@ QLabel#previewBadge {
 
 QFrame#card,
 QFrame#recipes_card,
+QFrame#recipe_preview_card,
 QFrame#temperatureCard,
 QFrame#thermalCard,
 QFrame#pumpCard,
@@ -425,6 +427,13 @@ QCheckBox {
 QCheckBox::indicator {
     width: @CHECKBOX_INDICATOR_SIZE@px;
     height: @CHECKBOX_INDICATOR_SIZE@px;
+}
+
+QPlainTextEdit#recipe_preview {
+    background: #ffffff;
+    border: 0;
+    color: #0f1a29;
+    font-size: 17px;
 }
 
 QPlainTextEdit#logBox {

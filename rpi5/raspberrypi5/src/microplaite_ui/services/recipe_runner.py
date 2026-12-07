@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -9,6 +10,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
+
+LOGGER = logging.getLogger(__name__)
 
 
 class RecipeRunState(StrEnum):
@@ -96,6 +99,7 @@ class RecipeRunner:
                     daemon=True,
                 )
                 self._thread.start()
+        LOGGER.info("Recipe started: %s (%d steps)", recipe.name, len(recipe.steps))
 
     def stop(
         self,
@@ -158,6 +162,10 @@ class RecipeRunner:
                 self._wait_reached = True
             self._condition.notify_all()
 
+    @property
+    def command_cancelled(self) -> bool:
+        return self._thread is threading.current_thread() and self._cancel_event.is_set()
+
     def snapshot(self) -> RecipeProgress:
         with self._condition:
             return replace(self._progress)
@@ -211,6 +219,8 @@ class RecipeRunner:
                 )
         if cancelled_at_completion:
             self._finish_if_cancelled()
+        else:
+            LOGGER.info("Recipe completed: %s", recipe.name)
 
     def _wait_duration(self, seconds: float) -> None:
         deadline = self._monotonic() + seconds
@@ -276,6 +286,18 @@ class RecipeRunner:
                 return False
             request_stop = self._stop_requested
             self._stop_requested = False
+            progress = self._progress
         if request_stop:
             self._global_stop()
+        # Logged after the hardware stop so logging never delays it.
+        LOGGER.log(
+            logging.WARNING if progress.state is RecipeRunState.ERROR else logging.INFO,
+            "Recipe %s %s at step %d/%d%s (hardware stop=%s)",
+            progress.recipe_name,
+            progress.state.value,
+            progress.step_number,
+            progress.total_steps,
+            f": {progress.error}" if progress.error else "",
+            request_stop,
+        )
         return True

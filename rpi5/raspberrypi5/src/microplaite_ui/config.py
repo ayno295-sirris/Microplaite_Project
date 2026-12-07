@@ -35,13 +35,19 @@ LINUX_USB_SERIAL_GLOBS = (
     "/dev/ttyACM*",
     "/dev/ttyUSB*",
 )
-DEFAULT_TARGET_C = 37.50
+DEFAULT_TARGET_C = 41.0
 THERMAL_TEST_MAX_TARGET_C = 60.0
 DEFAULT_PID_KP = 8.0
 DEFAULT_PID_KI = 0.03
 DEFAULT_PID_KD = 20.0
 DEFAULT_PID_LIMIT = 15.0
 DEFAULT_LOG_PERIOD_MS = 200
+APP_LOG_DIR_ENV = "MICROPLAITE_LOG_DIR"
+
+
+def app_log_dir() -> Path:
+    """Directory of the persistent application log, next to the autostart log."""
+    return Path(os.getenv(APP_LOG_DIR_ENV) or Path.home() / "MicroplaiteData" / "logs")
 
 
 def default_serial_port() -> str:

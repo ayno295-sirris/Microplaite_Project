@@ -27,7 +27,7 @@ from microplaite_ui.core.state import (
 from microplaite_ui.esp32.client import Esp32ClientError
 from microplaite_ui.esp32.fake_client import FakeEsp32Client
 from microplaite_ui.esp32.parser import ParsedMessage, parse_line
-from microplaite_ui.services import timelapse as timelapse_module
+from microplaite_ui.services import camera_worker, timelapse as timelapse_module
 from microplaite_ui.services.recipe_runner import RecipeRunState
 from microplaite_ui.services.recipes import (
     RecipeAction,
@@ -876,6 +876,57 @@ def test_recipes_designer_page_preserves_navigation_and_global_stop(tmp_path: Pa
     assert "STOP" in client.commands
 
 
+def test_recipe_preview_shows_selected_steps_in_order_without_running(tmp_path: Path) -> None:
+    write_recipe(
+        tmp_path / "recipe_1.json",
+        [
+            {"action": "SET_TEMPERATURE", "target_c": 44.25},
+            {"action": "HEATER_PID_ON"},
+            {"action": "WAIT_TEMPERATURE", "target_c": 44.25, "tolerance_c": 0.3, "timeout_s": 60},
+            {"action": "PUMP_PRIME"},
+            {"action": "PUMP_START", "rpm": -3.5},
+            {"action": "PUMP_SET_RPM", "rpm": 4},
+            {"action": "NEOPIXEL", "enabled": False, "brightness": 80},
+            {"action": "WAIT", "seconds": 2.5},
+            {"action": "PUMP_STOP"},
+            {"action": "HEATER_OFF"},
+        ],
+    )
+    (tmp_path / "z-invalid.json").write_text("{", encoding="utf-8")
+    controller, client = ready_recipe_controller()
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(controller, recipe_store=RecipeStore(tmp_path))
+    window.timer.stop()
+    window.show_recipes_page()
+    window.show()
+    app.processEvents()
+    client.commands.clear()
+
+    assert window.recipe_preview.isVisible()
+    assert window.recipe_preview.isReadOnly()
+    assert window.recipe_preview.toPlainText().splitlines() == [
+        "1. Set temperature to 44.25 °C",
+        "2. Start PID heating",
+        "3. Wait for 44.25 °C (±0.3 °C, max 60 s)",
+        "4. Prime pump",
+        "5. Start pump at 3.5 rpm (CCW)",
+        "6. Set pump speed to 4 rpm (CW)",
+        "7. NeoPixel off · brightness 80%",
+        "8. Wait 2.5 s",
+        "9. Stop pump",
+        "10. Stop heating",
+    ]
+
+    window.recipe_combo.setCurrentText("test_simple.json")
+    assert window.recipe_preview.toPlainText().startswith("1. Set temperature to 44.3 °C\n")
+
+    window.recipe_combo.setCurrentText("z-invalid.json")
+    window._render()
+    assert window.recipe_preview.toPlainText() == ""
+    assert window.recipe_state_label.text() == "Error"
+    assert client.commands == []
+
+
 def test_recipe_start_renders_progress_and_disables_manual_activation(
     tmp_path: Path,
 ) -> None:
@@ -992,6 +1043,13 @@ def test_recipe_completion_timeout_and_terminal_errors_render(tmp_path: Path) ->
     assert window.recipe_state_label.text() == "Error"
     assert "temperature timeout" in window.recipe_error_label.text()
 
+    window.recipe_combo.setCurrentText("test_simple.json")
+    window._render()
+
+    assert window.recipe_name_label.text() == "Test simple"
+    assert window.recipe_progress_label.text() == "step 0 / 0"
+    assert window.recipe_error_label.text() == ""
+
 
 def test_fault_and_lost_errors_stay_terminal_after_ready_render(tmp_path: Path) -> None:
     write_recipe(tmp_path / "a-wait.json", [{"action": "WAIT", "seconds": 30}])
@@ -1038,7 +1096,7 @@ def test_recipe_does_not_change_existing_logging_lifecycle(tmp_path: Path) -> No
     controller.stop_logging()
 
 
-def test_global_stop_cancels_recipe_before_ui_cleanup_and_hardware_stop(
+def test_global_stop_sends_hardware_stop_before_camera_cleanup(
     tmp_path: Path,
 ) -> None:
     write_recipe(tmp_path / "a-wait.json", [{"action": "WAIT", "seconds": 30}])
@@ -1050,19 +1108,17 @@ def test_global_stop_cancels_recipe_before_ui_cleanup_and_hardware_stop(
     order: list[str] = []
 
     controller.cancel_recipe = lambda reason="Stopped by operator": order.append("cancel")
-    window.timelapse_service.stop = lambda: order.append("timelapse")
-    window._stop_live_video = lambda: order.append("video")
-    controller.timelapse_neopixel_off = lambda: order.append("neopixel")
+    window.timelapse_service.stop = lambda **_: order.append("timelapse")
+    window._stop_camera = lambda *_: order.append("camera")
     controller.stop = lambda: order.append("hardware_stop")
 
     window._stop()
 
     assert order == [
         "cancel",
-        "timelapse",
-        "video",
-        "neopixel",
         "hardware_stop",
+        "camera",
+        "timelapse",
     ]
 
 
@@ -1081,7 +1137,7 @@ def test_camera_format_selection_prefers_largest_four_three_mode() -> None:
         def maxFrameRate(self) -> float:
             return self._fps
 
-    selected = main_window_module._best_camera_format(
+    selected = camera_worker._best_camera_format(
         [
             FakeFormat(1920, 1080),
             FakeFormat(1280, 720),
@@ -1091,6 +1147,11 @@ def test_camera_format_selection_prefers_largest_four_three_mode() -> None:
     )
 
     assert selected.resolution() == QSize(1600, 1200)
+    live = camera_worker._best_camera_format(
+        [FakeFormat(4032, 3040, 10), FakeFormat(640, 480, 80)], live=True,
+    )
+    assert live.resolution() == QSize(640, 480)
+    assert camera_worker._best_camera_format([FakeFormat(4032, 3040, 10)], live=True) is None
 
 
 def test_picamera_capture_plan_prefers_reported_sensor_resolution() -> None:
@@ -1102,7 +1163,7 @@ def test_picamera_capture_plan_prefers_reported_sensor_resolution() -> None:
             {"size": (1600, 1200)},
         ]
 
-    assert main_window_module._picamera_capture_plan(FakePicamera()) == (
+    assert camera_worker._picamera_capture_plan(FakePicamera()) == (
         (4056, 3040),
         {"output_size": (4056, 3040)},
     )
@@ -1116,7 +1177,7 @@ def test_picamera_capture_plan_uses_pixel_array_before_sensor_modes() -> None:
             {"size": (1600, 1200)},
         ]
 
-    assert main_window_module._picamera_capture_plan(FakePicamera()) == (
+    assert camera_worker._picamera_capture_plan(FakePicamera()) == (
         (3280, 2464),
         {"output_size": (3280, 2464)},
     )
@@ -1130,7 +1191,7 @@ def test_picamera_capture_plan_falls_back_to_largest_reported_mode() -> None:
             {"size": (1600, 1200)},
         ]
 
-    assert main_window_module._picamera_capture_plan(FakePicamera()) == (
+    assert camera_worker._picamera_capture_plan(FakePicamera()) == (
         (4056, 3040),
         {"output_size": (4056, 3040)},
     )
@@ -1140,7 +1201,7 @@ def test_picamera_capture_plan_leaves_driver_default_when_size_unknown() -> None
     class FakePicamera:
         sensor_modes = []
 
-    assert main_window_module._picamera_capture_plan(FakePicamera()) == (None, {})
+    assert camera_worker._picamera_capture_plan(FakePicamera()) == (None, {})
 
 
 def test_rgb_array_conversion_keeps_full_image_size() -> None:
@@ -1149,45 +1210,29 @@ def test_rgb_array_conversion_keeps_full_image_size() -> None:
     array = np.zeros((567, 1234, 3), dtype=np.uint8)
     array[0, 0] = [255, 0, 0]
 
-    image = main_window_module._qimage_from_rgb_array(array)
+    image = camera_worker._qimage_from_rgb_array(array)
 
     assert image.width() == 1234
     assert image.height() == 567
     assert image.pixelColor(0, 0).red() == 255
 
 
-def test_picamera_save_captures_fresh_frame(tmp_path) -> None:
-    import numpy as np
-
+def test_photo_save_uses_preview_from_camera_process(tmp_path, monkeypatch) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(AppController(FakeEsp32Client()))
     window.timer.stop()
-    stale = QImage(10, 10, QImage.Format.Format_RGB32)
-    stale.fill(0xAA0000)
-    with window._camera_image_lock:
-        window._camera_image = stale
+    fresh = QImage(11, 7, QImage.Format.Format_RGB32)
+    calls = []
 
-    class FakePicamera:
-        def __init__(self) -> None:
-            self.calls = 0
+    def capture(destination):
+        calls.append(destination)
+        return fresh
 
-        def capture_array(self, stream: str):
-            assert stream == "main"
-            self.calls += 1
-            array = np.zeros((7, 11, 3), dtype=np.uint8)
-            array[:, :] = [0, 255, 0]
-            return array
-
-    picamera = FakePicamera()
-    window._picamera = picamera
-
+    monkeypatch.setattr(window._camera_process, "capture", capture)
     saved = window._save_camera_image(tmp_path / "fresh.jpg")
 
-    assert saved == tmp_path / "fresh.jpg"
-    assert picamera.calls == 1
-    assert window._last_picture_image.width() == 11
-    assert window._last_picture_image.height() == 7
-    assert QImage(str(saved)).size() == window._last_picture_image.size()
+    assert calls == [saved]
+    assert window._last_picture_image.size() == fresh.size()
 
 
 def test_camera_preview_zoom_crops_last_picture_and_resets_pan() -> None:
@@ -1258,7 +1303,7 @@ def test_home_pid_button_starts_and_stops_pid() -> None:
     assert window.start_button.text() == "STOP PID"
     assert client.commands == [
         "CLEAR_ERROR",
-        "SET_TARGET 37.50",
+        "SET_TARGET 41.00",
         "SET_PID 8 0.03 20",
         "SET_PID_LIMIT 15",
         "PID_ON",
@@ -1309,9 +1354,9 @@ def test_temperature_dashboard_controls_pid_and_setpoint() -> None:
 
     window.temperature_target_plus_button.click()
 
-    assert window.controller.state.target_c == 37.6
-    assert window.temperature_target_value.text() == "37.60 °C"
-    assert client.commands == ["SET_TARGET 37.60"]
+    assert window.controller.state.target_c == 41.1
+    assert window.temperature_target_value.text() == "41.10 °C"
+    assert client.commands == ["SET_TARGET 41.10"]
 
     client.commands.clear()
     window.temperature_start_button.click()
@@ -1320,7 +1365,7 @@ def test_temperature_dashboard_controls_pid_and_setpoint() -> None:
     assert window.start_button.text() == "STOP PID"
     assert client.commands == [
         "CLEAR_ERROR",
-        "SET_TARGET 37.60",
+        "SET_TARGET 41.10",
         "SET_PID 8 0.03 20",
         "SET_PID_LIMIT 15",
         "PID_ON",
@@ -1334,7 +1379,7 @@ def test_temperature_setpoint_is_limited_to_experimental_maximum() -> None:
     client = RecordingClient()
     window = MainWindow(AppController(client))
     window.timer.stop()
-    window.controller.state.target_c = 59.9
+    window._nudge_target(18.9)
     client.commands.clear()
 
     window._nudge_target(0.1)
@@ -1367,7 +1412,7 @@ def test_main_window_restores_user_preferences_between_sessions() -> None:
     second = MainWindow(AppController(FakeEsp32Client()))
     second.timer.stop()
 
-    assert second.controller.state.target_c == 37.6
+    assert second.controller.state.target_c == 41.1
     assert second.controller.state.pump.target_rpm == 9.8
     assert second.controller.state.neopixel.enabled is False
     assert second.controller.state.neopixel.brightness_percent == 35
@@ -1476,6 +1521,31 @@ def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
     assert round(window.timelapse_live_preview.width() / window.timelapse_live_preview.height(), 2) == round(4 / 3, 2)
 
 
+def test_timelapse_displays_storage_error_after_usb_is_gone(tmp_path, monkeypatch) -> None:
+    from microplaite_ui.services.preferences import PreferencesStore
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller, preferences_store=PreferencesStore(tmp_path / "preferences.json"))
+    window.timer.stop()
+    try:
+        monkeypatch.setattr(window.timelapse_service, "external_storage_path", lambda: None)
+        window.storage_combo.setCurrentIndex(window.storage_combo.findData("external"))
+        window._timelapse_notice = "A previous notice"
+        window._camera_mode = "timelapse"
+        error = "USB storage disconnected. Timelapse stopped."
+        window.timelapse_service._set_error(error, "device=/dev/sda1", storage=True)
+        window._render_timelapse()
+
+        assert window.timelapse_error.text() == error
+        assert window.home_timelapse_status.text() == "Storage error"
+        assert window._camera_mode == "idle"
+        assert any("[Timelapse]" in line and "device=/dev/sda1" in line for line in controller.logs)
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_timelapse_fields_use_large_step_buttons() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(AppController(FakeEsp32Client()))
@@ -1539,8 +1609,11 @@ def test_timelapse_start_refuses_when_live_video_is_active() -> None:
     snap = window.timelapse_service.snapshot()
     assert snap.running is False
     assert snap.live_running is True
-    assert "Stop live video before starting timelapse" in window.timelapse_error.text()
-    assert "Stop live video before starting timelapse" in window.controller.logs
+    assert window._camera_mode == "live"
+    assert window._pending_timelapse is None
+    notice = "Stop the current camera operation before starting timelapse"
+    assert notice in window.timelapse_error.text()
+    assert notice in window.controller.logs
 
 
 def test_live_video_start_refuses_when_timelapse_is_active() -> None:
@@ -1567,7 +1640,7 @@ def test_live_video_start_turns_neopixel_on_and_stop_turns_it_off(monkeypatch) -
     window.test_brightness_spin.setValue(66)
     client.commands.clear()
 
-    def fake_start_usb_camera(mode: str, require_qt_recorder: bool = False) -> bool:
+    def fake_start_usb_camera(mode: str, video: Path | None = None) -> bool:
         window._camera_mode = mode
         image = QImage(32, 24, QImage.Format.Format_RGB32)
         image.fill(0x216EE5)
@@ -1578,6 +1651,8 @@ def test_live_video_start_turns_neopixel_on_and_stop_turns_it_off(monkeypatch) -
     monkeypatch.setattr(window, "_start_usb_camera", fake_start_usb_camera)
 
     window._start_live_video()
+    window._camera_status_changed("ready", "")
+    window._receive_camera_preview(QImage(32, 24, QImage.Format.Format_RGB32))
 
     assert window.timelapse_service.snapshot().live_running is True
     assert window.controller.state.neopixel.enabled is True
@@ -1585,7 +1660,7 @@ def test_live_video_start_turns_neopixel_on_and_stop_turns_it_off(monkeypatch) -
     assert window.timelapse_camera_badge.text() == "Live"
     assert window.camera_preview_badge.text() == "Live"
     assert client.commands == ["NEOPIXEL_BRIGHTNESS 66", "NEOPIXEL_ON"]
-    assert window._video_recorder is None
+    assert window._camera_process.state != "recording"
 
     client.commands.clear()
     window._stop_live_video()
@@ -1602,55 +1677,33 @@ def test_live_video_recording_uses_selected_internal_storage(tmp_path, monkeypat
     window.timer.stop()
     client.commands.clear()
 
-    class FakeRecorder:
-        def __init__(self) -> None:
-            self.recorded = False
-            self.stopped = False
-
-        def record(self) -> None:
-            self.recorded = True
-
-        def stop(self) -> None:
-            self.stopped = True
-
-    recorder = FakeRecorder()
     destinations = []
 
-    def fake_start_usb_camera(mode: str, require_qt_recorder: bool = False) -> bool:
+    def fake_start_usb_camera(mode: str, video: Path | None = None) -> bool:
         window._camera_mode = mode
-        image = QImage(32, 24, QImage.Format.Format_RGB32)
-        image.fill(0x216EE5)
-        with window._camera_image_lock:
-            window._camera_image = image
+        destinations.append(video)
         return True
-
-    def fake_create_video_recorder(destination):
-        destinations.append(destination)
-        return recorder
 
     monkeypatch.setattr(main_window_module, "resolve_storage_path", lambda kind, mode: tmp_path / kind)
     monkeypatch.setattr(window, "_start_usb_camera", fake_start_usb_camera)
-    monkeypatch.setattr(window, "_create_video_recorder", fake_create_video_recorder)
     window.test_record_video_check.setChecked(True)
 
     window._start_live_video()
+    window._camera_process._set_status("recording")
+    window._receive_camera_preview(QImage(32, 24, QImage.Format.Format_RGB32))
 
-    assert recorder.recorded is True
-    assert destinations
     assert destinations[0].parent == tmp_path / "video"
     assert destinations[0].name.startswith("video_")
     assert destinations[0].suffix == ".mp4"
-    assert window._video_recorder is recorder
     assert window.home_camera_badge.text() == "Live"
     assert window.camera_preview_badge.text() == "Recording"
-    assert "video recording started" in "\n".join(window.controller.logs)
 
     window._stop_live_video()
+    window._camera_process.video_saved.emit(str(destinations[0]))
 
-    assert recorder.stopped is True
-    assert window._video_recorder is None
+    assert window._camera_process.state == "idle"
     assert window._last_video_path == str(destinations[0])
-    assert "video recording stopped" in "\n".join(window.controller.logs)
+    assert "Video saved" in "\n".join(window.controller.logs)
 
 
 def test_live_video_recording_refuses_absent_external_storage(monkeypatch) -> None:
@@ -1659,7 +1712,7 @@ def test_live_video_recording_refuses_absent_external_storage(monkeypatch) -> No
     window.timer.stop()
     called = {"camera": False}
 
-    def fake_start_usb_camera(mode: str, require_qt_recorder: bool = False) -> bool:
+    def fake_start_usb_camera(mode: str, video: Path | None = None) -> bool:
         called["camera"] = True
         return True
 
@@ -1720,7 +1773,7 @@ def test_test_capture_runs_without_live_and_toggles_neopixel(tmp_path, monkeypat
     app.processEvents()
     client.commands.clear()
 
-    def fake_start_usb_camera(mode: str, require_qt_recorder: bool = False) -> bool:
+    def fake_start_usb_camera(mode: str, video: Path | None = None) -> bool:
         window._camera_mode = mode
         image = QImage(32, 24, QImage.Format.Format_RGB32)
         image.fill(0x216EE5)
@@ -1731,7 +1784,18 @@ def test_test_capture_runs_without_live_and_toggles_neopixel(tmp_path, monkeypat
     monkeypatch.setattr(window, "_start_usb_camera", fake_start_usb_camera)
     window.light_stabilization_spin.setValue(0)
 
+    def capture(destination):
+        image = QImage(32, 24, QImage.Format.Format_RGB32)
+        assert image.save(str(destination))
+        return image
+
+    monkeypatch.setattr(window._camera_process, "capture", capture)
     window._test_capture()
+    window._camera_status_changed("ready", "")
+    deadline = time.monotonic() + 2
+    while window._camera_mode != "idle" and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
 
     saved = list(tmp_path.glob("test_capture_*.jpg"))
     assert len(saved) == 1
@@ -1754,7 +1818,7 @@ def test_test_capture_runs_without_live_and_toggles_neopixel(tmp_path, monkeypat
     ]
 
 
-def test_timelapse_camera_preview_uses_only_saved_images(tmp_path) -> None:
+def test_timelapse_camera_preview_uses_only_saved_images(tmp_path, monkeypatch) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(AppController(FakeEsp32Client()))
     window.timer.stop()
@@ -1771,6 +1835,7 @@ def test_timelapse_camera_preview_uses_only_saved_images(tmp_path) -> None:
     assert window._preview_badge_text() == "Last picture"
     assert window._preview_image().pixelColor(0, 0).name() == "#aa0000"
 
+    monkeypatch.setattr(window._camera_process, "capture", lambda _: live_frame)
     saved = window._save_camera_image(tmp_path / "saved.jpg")
 
     assert saved == tmp_path / "saved.jpg"
@@ -2079,3 +2144,53 @@ def test_camera_page_contains_live_controls_and_full_preview() -> None:
     assert window.camera_preview.height() >= 580
     assert round(window.camera_preview.width() / window.camera_preview.height(), 2) == round(4 / 3, 2)
     assert not hasattr(window, "camera_status")
+
+
+def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client(), status_logger=StatusCsvLogger(tmp_path))
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.temp_c = 41.1
+    controller.state.sensor_valid = True
+    window._render()
+    app.processEvents()
+
+    assert window.home_temp_value.text() == "41.10 °C"
+    assert window.thermal_temp_value.text() == "41.10 °C"
+
+    controller.state.connected = False
+    window._render()
+
+    for label in (
+        window.home_temp_value,
+        window.temperature_temp_value,
+        window.thermal_temp_value,
+    ):
+        assert label.text() == "--.- °C"
+    assert window.home_thermo_label.text() == "Thermocouple Unknown"
+    assert window.home_thermo_dot.objectName() == "statusDotError"
+    window.close()
+
+
+def test_sigterm_closes_the_window() -> None:
+    import signal
+
+    from microplaite_ui import main as main_module
+
+    class Window:
+        closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    window = Window()
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        main_module._close_on_sigterm(window)
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert window.closed == 1

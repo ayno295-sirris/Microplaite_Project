@@ -16,8 +16,8 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-    QSpacerItem, QVBoxLayout, QWidget)
+    QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+    QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
 
 class Ui_RecipesPage(object):
     def setupUi(self, RecipesPage):
@@ -87,6 +87,7 @@ class Ui_RecipesPage(object):
         self.recipes_page_layout.addWidget(self.recipes_header)
 
         self.recipes_content_layout = QHBoxLayout()
+        self.recipes_content_layout.setSpacing(16)
         self.recipes_content_layout.setObjectName(u"recipes_content_layout")
         self.recipes_content_left_spacer = QSpacerItem(40, 20, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
@@ -94,8 +95,8 @@ class Ui_RecipesPage(object):
 
         self.recipes_card = QFrame(RecipesPage)
         self.recipes_card.setObjectName(u"recipes_card")
-        self.recipes_card.setMinimumSize(QSize(900, 430))
-        self.recipes_card.setMaximumSize(QSize(900, 430))
+        self.recipes_card.setMinimumSize(QSize(688, 430))
+        self.recipes_card.setMaximumSize(QSize(688, 430))
         self.recipes_card.setFrameShape(QFrame.Shape.NoFrame)
         self.recipes_card_layout = QVBoxLayout(self.recipes_card)
         self.recipes_card_layout.setSpacing(12)
@@ -211,6 +212,29 @@ class Ui_RecipesPage(object):
 
         self.recipes_content_layout.addWidget(self.recipes_card)
 
+        self.recipe_preview_card = QFrame(RecipesPage)
+        self.recipe_preview_card.setObjectName(u"recipe_preview_card")
+        self.recipe_preview_card.setMinimumSize(QSize(432, 430))
+        self.recipe_preview_card.setMaximumSize(QSize(432, 430))
+        self.recipe_preview_layout = QVBoxLayout(self.recipe_preview_card)
+        self.recipe_preview_layout.setSpacing(12)
+        self.recipe_preview_layout.setObjectName(u"recipe_preview_layout")
+        self.recipe_preview_layout.setContentsMargins(24, 20, 24, 20)
+        self.recipe_preview_caption = QLabel(self.recipe_preview_card)
+        self.recipe_preview_caption.setObjectName(u"recipe_preview_caption")
+        self.recipe_preview_caption.setFont(font1)
+
+        self.recipe_preview_layout.addWidget(self.recipe_preview_caption)
+
+        self.recipe_preview = QPlainTextEdit(self.recipe_preview_card)
+        self.recipe_preview.setObjectName(u"recipe_preview")
+        self.recipe_preview.setReadOnly(True)
+
+        self.recipe_preview_layout.addWidget(self.recipe_preview)
+
+
+        self.recipes_content_layout.addWidget(self.recipe_preview_card)
+
         self.recipes_content_right_spacer = QSpacerItem(40, 20, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         self.recipes_content_layout.addItem(self.recipes_content_right_spacer)
@@ -227,6 +251,7 @@ class Ui_RecipesPage(object):
         QWidget.setTabOrder(self.recipes_global_stop_button, self.recipe_combo)
         QWidget.setTabOrder(self.recipe_combo, self.recipe_start_button)
         QWidget.setTabOrder(self.recipe_start_button, self.recipe_stop_button)
+        QWidget.setTabOrder(self.recipe_stop_button, self.recipe_preview)
 
         self.retranslateUi(RecipesPage)
 
@@ -253,5 +278,10 @@ class Ui_RecipesPage(object):
         self.recipe_error_label.setText("")
         self.recipe_start_button.setText(QCoreApplication.translate("RecipesPage", u"START RECIPE", None))
         self.recipe_stop_button.setText(QCoreApplication.translate("RecipesPage", u"STOP RECIPE", None))
+        self.recipe_preview_caption.setText(QCoreApplication.translate("RecipesPage", u"Recipe preview", None))
+#if QT_CONFIG(accessibility)
+        self.recipe_preview.setAccessibleName(QCoreApplication.translate("RecipesPage", u"Recipe preview", None))
+#endif // QT_CONFIG(accessibility)
+        self.recipe_preview.setPlaceholderText(QCoreApplication.translate("RecipesPage", u"No steps to preview", None))
     # retranslateUi
 

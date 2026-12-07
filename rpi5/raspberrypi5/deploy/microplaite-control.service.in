@@ -1,0 +1,21 @@
+# systemd user unit for Microplaite Control, installed by scripts/install_autostart.py.
+# The desktop autostart entry starts it once the labwc session is up:
+# graphical-session.target is never activated on this Raspberry Pi OS session.
+# Output goes to ~/MicroplaiteData/logs/autostart.log and microplaite.log.
+
+[Unit]
+Description=Microplaite Control GUI
+
+[Service]
+Type=simple
+ExecStart=@LAUNCHER@ --autostart --fullscreen
+# SIGTERM closes the window: camera, CSV and serial session are shut down cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# A crash or a kill restarts the GUI after 10 s. It resynchronizes the ESP32 and
+# resumes CSV logging, but never restarts the heater, the pump or a recipe. A
+# normal close (exit 0) is not restarted.
+Restart=on-failure
+RestartSec=10
+# Exit code 2: another instance already holds the lock, do not restart in a loop.
+RestartPreventExitStatus=2

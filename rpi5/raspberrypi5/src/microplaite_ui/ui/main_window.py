@@ -2,25 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
-from PySide6.QtMultimedia import (
-    QCamera,
-    QCameraFormat,
-    QMediaCaptureSession,
-    QMediaDevices,
-    QMediaFormat,
-    QMediaRecorder,
-    QVideoFrame,
-    QVideoSink,
-)
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -35,6 +27,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScroller,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -47,14 +40,16 @@ from microplaite_ui.config import (
     DEFAULT_LOG_PERIOD_MS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
-    THERMAL_TEST_MAX_TARGET_C,
 )
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState, derive_system_status
+from microplaite_ui.services.camera_process import CameraProcess
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 from microplaite_ui.services.recipe_runner import RecipeExecutionError, RecipeRunState
 from microplaite_ui.services.recipes import (
+    RecipeAction,
     RecipeDefinition,
+    RecipeStep,
     RecipeStore,
     RecipeValidationError,
 )
@@ -67,6 +62,11 @@ from microplaite_ui.services.storage import (
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
+
+LOGGER = logging.getLogger(__name__)
+# The ESP32 session is LOST when the GUI consumes no STATUS for 2 s. A late UI tick
+# is logged so a freeze can be traced to what the operator was doing.
+GUI_STALL_WARNING_S = 1.0
 
 
 class ClickableCard(QFrame):
@@ -203,6 +203,7 @@ class NeoRingPreview(QWidget):
 
 class MainWindow(QMainWindow):
     preview_refresh_requested = Signal()
+    photo_finished = Signal()
 
     CAMERA_HOME_PREVIEW_SIZE = (464, 348)
     CAMERA_TEST_PREVIEW_SIZE = (468, 351)
@@ -228,8 +229,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.controller = controller
         self._preferences_store = preferences_store or PreferencesStore()
+        preferences = self._preferences_store.load()
+        self._manual_target_c = preferences.target_c
         self._recipe_store = recipe_store or RecipeStore()
         self._selected_recipe: RecipeDefinition | None = None
+        self._show_recipe_progress = False
         self._loading_preferences = False
         self._port_labels: list[QLabel] = []
         self._status_pills: list[QLabel] = []
@@ -237,25 +241,22 @@ class MainWindow(QMainWindow):
         self._plot_curves: list[pg.PlotDataItem] = []
         self._target_lines: list[pg.InfiniteLine] = []
         self._logs_visible = False
-        self._camera: QCamera | None = None
-        self._camera_session: QMediaCaptureSession | None = None
-        self._camera_sink: QVideoSink | None = None
-        self._video_recorder: QMediaRecorder | None = None
-        self._picamera: object | None = None
-        self._picamera_timer = QTimer(self)
-        self._picamera_timer.timeout.connect(self._capture_picamera_frame)
-        self._picamera_capture_lock = threading.Lock()
-        self._picamera_error_logged = False
-        self._camera_backend = "idle"
+        self._camera_process = CameraProcess(self)
+        self._camera_process.frame_ready.connect(self._receive_camera_preview)
+        self._camera_process.status_changed.connect(self._camera_status_changed)
+        self._camera_process.video_saved.connect(self._video_saved)
         self._camera_mode = "idle"
         self._camera_image = QImage()
-        self._camera_frame_logged = False
+        self._camera_preview_key = None
+        self._camera_notice = ""
+        self._live_light_started = False
+        self._pending_timelapse: TimelapseSettings | None = None
+        self._photo_thread: threading.Thread | None = None
         self._camera_zoom = self.CAMERA_ZOOM_MIN
         self._camera_pan_x = 0.0
         self._camera_pan_y = 0.0
         self._last_picture_image = QImage()
         self._last_picture_path = ""
-        self._video_recording_path = ""
         self._last_video_path = ""
         self._camera_image_lock = threading.Lock()
         self._timelapse_notice = ""
@@ -271,11 +272,13 @@ class MainWindow(QMainWindow):
             neopixel_on=self.controller.timelapse_neopixel_on,
             neopixel_off=self.controller.timelapse_neopixel_off,
             set_neopixel_brightness=self.controller.timelapse_neopixel_brightness,
-            log=self.controller.logs.append,
+            log=self._log_timelapse,
         )
         self._load_latest_picture_preview()
         self._build()
         self.preview_refresh_requested.connect(self._refresh_camera_previews)
+        self.photo_finished.connect(self._finish_test_capture)
+        self.pages.currentChanged.connect(self._refresh_camera_previews)
         self.setWindowTitle("Microplaite Control")
         self.setFixedSize(SCREEN_WIDTH, SCREEN_HEIGHT)
         self.setStyleSheet(QSS)
@@ -285,9 +288,10 @@ class MainWindow(QMainWindow):
             self._refresh()
         if self.controller.state.connected:
             self.controller.start_live_updates()
-        self._apply_preferences(self._preferences_store.load())
+        self._apply_preferences(preferences)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_serial)
+        self._last_tick_at: float | None = None
         self.timer.start(DEFAULT_LOG_PERIOD_MS)
 
     def _build(self) -> None:
@@ -333,6 +337,7 @@ class MainWindow(QMainWindow):
 
         self.bottom_status = QLabel()
         self.bottom_status.setObjectName("bottomStatus")
+        self.bottom_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.bottom_status)
 
         self.log_view = QPlainTextEdit()
@@ -618,6 +623,10 @@ class MainWindow(QMainWindow):
         self.recipe_error_label = form.recipe_error_label
         self.recipe_start_button = form.recipe_start_button
         self.recipe_stop_button = form.recipe_stop_button
+        self.recipe_preview = form.recipe_preview
+        QScroller.grabGesture(
+            self.recipe_preview.viewport(), QScroller.ScrollerGestureType.TouchGesture
+        )
 
         form.recipes_back_button.clicked.connect(self.show_home_page)
         form.recipes_reconnect_button.clicked.connect(self._reconnect)
@@ -637,6 +646,10 @@ class MainWindow(QMainWindow):
 
     def _select_recipe(self, index: int) -> None:
         self._selected_recipe = None
+        self._show_recipe_progress = False
+        self.recipe_preview.clear()
+        self.recipe_step_label.setText("-")
+        self.recipe_progress_label.setText("step 0 / 0")
         if index < 0:
             self.recipe_name_label.setText("-")
             self.recipe_state_label.setText("Stopped")
@@ -655,6 +668,12 @@ class MainWindow(QMainWindow):
         self.recipe_name_label.setText(recipe.name)
         self.recipe_state_label.setText("Stopped")
         self.recipe_error_label.clear()
+        self.recipe_preview.setPlainText(
+            "\n".join(
+                f"{number}. {_describe_recipe_step(step)}"
+                for number, step in enumerate(recipe.steps, start=1)
+            )
+        )
 
     def _build_thermal_page(self) -> QWidget:
         root, layout = self._page_root()
@@ -1361,6 +1380,7 @@ class MainWindow(QMainWindow):
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - closing must always continue
+            LOGGER.exception("%s failed during close", label)
             self.controller.logs.append(f"{label} failed during close: {exc}")
 
     def _detail_header(self, title: str) -> QWidget:
@@ -1526,7 +1546,9 @@ class MainWindow(QMainWindow):
             plot.setLabel("bottom", "Time", units="s")
         plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         curve = plot.plot([], [], pen=pg.mkPen("#216ee5", width=3))
-        target = pg.InfiniteLine(pos=37.5, angle=0, movable=False, pen=pg.mkPen("#149653", width=1))
+        target = pg.InfiniteLine(
+            pos=self._manual_target_c, angle=0, movable=False, pen=pg.mkPen("#149653", width=1)
+        )
         plot.addItem(target)
         self._plot_curves.append(curve)
         self._target_lines.append(target)
@@ -1548,230 +1570,90 @@ class MainWindow(QMainWindow):
         combo.addItem("External disk", "external")
         return combo
 
-    def _start_usb_camera(self, mode: str, require_qt_recorder: bool = False) -> bool:
-        if not require_qt_recorder and self._start_picamera2_camera(mode):
-            return True
-        return self._start_qt_camera(mode)
-
-    def _start_picamera2_camera(self, mode: str) -> bool:
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            self._set_camera_text("Camera disabled in test mode")
+    def _start_usb_camera(self, mode: str, video: Path | None = None) -> bool:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or self._camera_active():
             return False
-        try:
-            from picamera2 import Picamera2
-        except Exception as exc:
-            self.controller.logs.append(f"Picamera2 unavailable: {exc}")
-            return False
-        try:
-            picamera = Picamera2()
-            size, sensor_config = _picamera_capture_plan(picamera)
-            main_config: dict[str, object] = {"format": "RGB888"}
-            raw_config: dict[str, object] = {}
-            if size is not None:
-                main_config["size"] = size
-                raw_config["size"] = size
-            config = picamera.create_still_configuration(
-                main=main_config,
-                raw=raw_config,
-                sensor=sensor_config,
-                buffer_count=2,
-            )
-            picamera.configure(config)
-            picamera.start()
-        except Exception as exc:
-            self.controller.logs.append(f"Picamera2 start failed: {exc}")
-            try:
-                picamera.close()
-            except Exception:
-                pass
-            return False
-        self._picamera = picamera
-        self._picamera_error_logged = False
-        self._camera_backend = "picamera2"
         self._camera_mode = mode
-        self._camera_frame_logged = False
-        if mode == "timelapse":
-            if self._preview_image().isNull():
-                self._set_camera_text("Waiting for first raw image")
-            else:
-                self._refresh_camera_previews()
-        else:
-            label = f"{size[0]}x{size[1]}" if size is not None else "Picamera2 default"
-            self._set_camera_text(f"Raw camera image: {label}")
-        self.controller.logs.append(_picamera_modes_text(picamera))
-        if size is None:
-            self.controller.logs.append("Picamera2 raw frame selected: driver default")
-        else:
-            self.controller.logs.append(f"Picamera2 raw frame requested: {size[0]}x{size[1]}")
-        self._picamera_timer.start(250)
-        self._capture_picamera_frame()
-        message = {
-            "live": "raw live image started",
-            "timelapse": "raw timelapse camera started",
-            "test_capture": "raw test capture camera started",
-        }.get(mode, "raw camera started")
-        self.controller.logs.append(message)
-        return True
-
-    def _start_qt_camera(self, mode: str) -> bool:
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            self._set_camera_text("Camera disabled in test mode")
+        if not self._camera_process.start(mode, video):
+            self._camera_mode = "idle"
             return False
-        devices = QMediaDevices.videoInputs()
-        if not devices:
-            self._set_camera_text("No USB camera detected")
-            return False
-        self._camera_sink = QVideoSink()
-        self._camera_sink.videoFrameChanged.connect(self._show_camera_frame)
-        self._camera_session = QMediaCaptureSession()
-        camera_device = devices[0]
-        self._camera = QCamera(camera_device)
-        camera_format = _best_camera_format(camera_device.videoFormats())
-        if camera_format is not None:
-            self._camera.setCameraFormat(camera_format)
-        self._camera_frame_logged = False
-        self._camera_backend = "qt"
-        self._camera.errorOccurred.connect(lambda *_: self._set_camera_text("Camera error"))
-        self._camera_session.setCamera(self._camera)
-        self._camera_session.setVideoSink(self._camera_sink)
-        self._camera_mode = mode
-        if mode == "timelapse":
-            if self._preview_image().isNull():
-                self._set_camera_text("Waiting for first timelapse image")
-            else:
-                self._refresh_camera_previews()
-        else:
-            self._set_camera_text(f"USB camera: {camera_device.description()}")
-        self._camera.start()
-        if camera_format is not None:
-            size = camera_format.resolution()
-            self.controller.logs.append(f"camera format selected: {size.width()}x{size.height()}")
-        message = {
-            "live": "live video started",
-            "timelapse": "timelapse camera started",
-            "test_capture": "test capture camera started",
-        }.get(mode, "camera started")
-        self.controller.logs.append(message)
         return True
 
     def _stop_camera(self, text: str, log_message: str | None = None) -> None:
-        self._stop_video_recording()
-        self._stop_picamera()
-        if self._camera is not None:
-            self._camera.stop()
-        if log_message:
-            self.controller.logs.append(log_message)
-        self._camera = None
-        self._camera_session = None
-        self._camera_sink = None
-        self._camera_backend = "idle"
         self._camera_mode = "idle"
+        self._pending_timelapse = None
+        self._camera_notice = text
+        self._camera_process.stop()
         with self._camera_image_lock:
             self._camera_image = QImage()
-            has_last_picture = not self._last_picture_image.isNull()
-        if has_last_picture:
-            self._paint_camera_image()
-        else:
-            self._set_camera_text(text)
+        if log_message:
+            self.controller.logs.append(log_message)
+        self._refresh_camera_previews()
 
-    def _set_camera_text(self, text: str) -> None:
-        previews = (
-            self.home_camera_preview,
-            self.camera_preview,
-            getattr(self, "timelapse_live_preview", None),
-        )
-        for preview in previews:
-            if preview is None:
-                continue
-            preview.clear()
-            preview.setText(text)
+    def _receive_camera_preview(self, image: QImage) -> None:
+        if self._camera_mode == "live":
+            with self._camera_image_lock:
+                self._camera_image = image
+            self._refresh_camera_previews()
 
-    def _show_camera_frame(self, frame: QVideoFrame) -> None:
-        image = frame.toImage()
-        if image.isNull():
+    def _camera_status_changed(self, state: str, detail: str) -> None:
+        if state == "idle" and self._close_cleanup_done:
+            QTimer.singleShot(0, self.close)
             return
-        if not self._camera_frame_logged:
-            self.controller.logs.append(f"camera frame received: {image.width()}x{image.height()}")
-            self._camera_frame_logged = True
-        with self._camera_image_lock:
-            self._camera_image = image.copy()
-        if self._camera_mode == "timelapse":
+        if self._camera_mode == "idle":
             return
-        self._paint_camera_image()
+        if state in {"opening", "retry", "error"}:
+            notices = {"opening": "Starting camera…", "retry": "Reconnecting camera…",
+                       "error": "Camera unavailable"}
+            self._camera_notice = notices[state] + (f" {detail}" if detail else "")
+            if detail:
+                self.controller.logs.append(self._camera_notice)
+            with self._camera_image_lock:
+                self._camera_image = QImage()
+            if state == "error" and self._camera_mode == "test_capture":
+                self._set_timelapse_notice(self._camera_notice)
+                self._camera_mode = "idle"
+        elif state in {"ready", "recording"}:
+            self._camera_notice = ""
+            if self._camera_mode == "live" and not self._live_light_started:
+                self._live_light_started = True
+                self._live_neopixel_on()
+            elif self._camera_mode == "timelapse" and self._pending_timelapse is not None:
+                settings = self._pending_timelapse
+                self._pending_timelapse = None
+                if not self.timelapse_service.start(settings):
+                    self._stop_camera("Timelapse camera stopped")
+            elif self._camera_mode == "test_capture" and self._photo_thread is None:
+                self._begin_test_capture()
+        if state != "opening":
+            self._render()
 
-    def _capture_picamera_frame(self) -> None:
-        if self._picamera is None:
-            return
-        try:
-            image = self._capture_picamera_image()
-        except Exception as exc:
-            if not self._picamera_error_logged:
-                self.controller.logs.append(f"Picamera2 frame failed: {exc}")
-                self._picamera_error_logged = True
-            return
-        if image.isNull():
-            return
-        if not self._camera_frame_logged:
-            self.controller.logs.append(f"raw frame received: {image.width()}x{image.height()}")
-            self._camera_frame_logged = True
-        with self._camera_image_lock:
-            self._camera_image = image.copy()
-        if self._camera_mode == "timelapse":
-            return
-        self._paint_camera_image()
-
-    def _capture_picamera_image(self) -> QImage:
-        picamera = self._picamera
-        if picamera is None:
-            return QImage()
-        with self._picamera_capture_lock:
-            array = picamera.capture_array("main")
-        return _qimage_from_rgb_array(array)
-
-    def _stop_picamera(self) -> None:
-        self._picamera_timer.stop()
-        picamera = self._picamera
-        self._picamera = None
-        if picamera is None:
-            return
-        try:
-            picamera.stop()
-        except Exception:
-            pass
-        try:
-            picamera.close()
-        except Exception:
-            pass
+    def _video_saved(self, path: str) -> None:
+        self._last_video_path = path
+        self.controller.logs.append(f"Video saved: {path}")
+        self._render_video_status()
 
     def _paint_camera_image(self) -> None:
-        self._render_dashboard_camera_preview()
+        badge, message, dashboard, tooltip = self._dashboard_camera_content()
         image = self._preview_image()
-        if image.isNull():
+        previews = (self.camera_preview, self.timelapse_live_preview)
+        key = (dashboard.cacheKey(), image.cacheKey(), badge, message, tooltip, self._camera_notice,
+               self._camera_zoom, self._camera_pan_x, self._camera_pan_y,
+               self.home_camera_preview.size(), *(preview.size() for preview in previews))
+        if key == self._camera_preview_key:
             return
-        previews = (
-            self.camera_preview,
-            getattr(self, "timelapse_live_preview", None),
-        )
-        for preview in previews:
-            if preview is None:
-                continue
-            if preview.size().isEmpty():
-                continue
-            scaled = self._camera_preview_pixmap(image, preview)
-            preview.setText("")
-            preview.setPixmap(scaled)
-
-    def _render_dashboard_camera_preview(self) -> None:
-        badge, message, image, tooltip = self._dashboard_camera_content()
+        self._camera_preview_key = key
         self.home_camera_badge.setText(badge)
         self.home_camera_badge.setToolTip(tooltip)
-        self.home_camera_preview.clear()
+        self._paint_preview(self.home_camera_preview, dashboard, message)
+        for preview in previews:
+            self._paint_preview(preview, image, self._camera_notice or "No image")
+
+    def _paint_preview(self, preview: QLabel, image: QImage, message: str) -> None:
         if image.isNull():
-            self.home_camera_preview.setText(message)
-            return
-        self.home_camera_preview.setPixmap(
-            self._camera_preview_pixmap(image, self.home_camera_preview)
-        )
+            preview.setText(message)
+        elif not preview.size().isEmpty():
+            preview.setPixmap(self._camera_preview_pixmap(image, preview))
 
     def _dashboard_camera_content(self) -> tuple[str, str, QImage, str]:
         snap = self.timelapse_service.snapshot()
@@ -1781,7 +1663,9 @@ class MainWindow(QMainWindow):
                 and snap.live_running
                 and not self._camera_image.isNull()
             ):
-                return "Live", "", self._camera_image.copy(), ""
+                return "Live", "", QImage(self._camera_image), ""
+            if self._camera_mode == "live" and snap.live_running:
+                return "Camera", self._camera_notice or "Waiting for camera image…", QImage(), ""
             if self._camera_mode == "timelapse" and snap.running:
                 if not snap.last_file:
                     return (
@@ -1794,9 +1678,12 @@ class MainWindow(QMainWindow):
                     self._last_picture_path == snap.last_file
                     and not self._last_picture_image.isNull()
                 ):
-                    image = self._last_picture_image.copy()
+                    image = QImage(self._last_picture_image)
                 else:
-                    image = QImage(snap.last_file)
+                    image = _read_picture_preview(snap.last_file)
+                    if not image.isNull():
+                        self._last_picture_path = snap.last_file
+                        self._last_picture_image = image
                 if not image.isNull():
                     return "Time-lapse", "", image, snap.last_file
         return (
@@ -1877,33 +1764,21 @@ class MainWindow(QMainWindow):
     def _preview_image(self) -> QImage:
         with self._camera_image_lock:
             if self._camera_mode in {"live", "test_capture"} and not self._camera_image.isNull():
-                return self._camera_image.copy()
-            return self._last_picture_image.copy()
+                return QImage(self._camera_image)
+            if self._camera_mode == "live":
+                return QImage()
+            return QImage(self._last_picture_image)
 
     def _save_camera_image(self, destination: Path) -> Path:
-        if self._picamera is not None:
-            try:
-                image = self._capture_picamera_image()
-            except Exception as exc:
-                raise RuntimeError(f"camera image capture failed: {exc}") from exc
-            with self._camera_image_lock:
-                self._camera_image = image.copy()
-        else:
-            with self._camera_image_lock:
-                image = self._camera_image.copy()
-        if image.isNull():
-            raise RuntimeError("no camera frame available")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if not image.save(str(destination), "JPG"):
-            raise RuntimeError(f"camera image save failed: {destination}")
+        image = self._camera_process.capture(destination)
         with self._camera_image_lock:
-            self._last_picture_image = image.copy()
+            self._last_picture_image = image
             self._last_picture_path = str(destination)
         self.preview_refresh_requested.emit()
         return destination
 
     def _camera_active(self) -> bool:
-        return self._camera is not None or self._picamera is not None
+        return self._camera_process.busy or (self._photo_thread is not None and self._photo_thread.is_alive())
 
     def _video_recording_enabled(self) -> bool:
         return bool(getattr(self, "test_record_video_check", None) and self.test_record_video_check.isChecked())
@@ -1918,57 +1793,6 @@ class MainWindow(QMainWindow):
         base = resolve_storage_path("video", self._video_storage_mode())
         ensure_writable(base)
         return unique_path(base, f"video_{stamp()}", ".mp4")
-
-    def _create_video_recorder(self, destination: Path) -> QMediaRecorder:
-        if self._camera_session is None:
-            raise RuntimeError("camera session unavailable")
-        recorder = QMediaRecorder(self)
-        media_format = QMediaFormat()
-        media_format.setFileFormat(QMediaFormat.FileFormat.MPEG4)
-        recorder.setMediaFormat(media_format)
-        recorder.setOutputLocation(QUrl.fromLocalFile(str(destination)))
-        recorder.errorOccurred.connect(lambda *_: self._video_recording_error(recorder.errorString()))
-        self._camera_session.setRecorder(recorder)
-        return recorder
-
-    def _start_video_recording(self, destination: Path) -> bool:
-        try:
-            recorder = self._create_video_recorder(destination)
-            recorder.record()
-        except Exception as exc:
-            self._set_timelapse_notice(f"Video recording not started: {exc}")
-            return False
-        self._video_recorder = recorder
-        self._video_recording_path = str(destination)
-        self._last_video_path = str(destination)
-        self.controller.logs.append(f"video recording started: {destination}")
-        return True
-
-    def _stop_video_recording(self) -> None:
-        recorder = self._video_recorder
-        if recorder is None:
-            return
-        path = self._video_recording_path
-        try:
-            recorder.stop()
-        except Exception as exc:
-            self.controller.logs.append(f"video recording stop failed: {exc}")
-        if self._camera_session is not None:
-            try:
-                self._camera_session.setRecorder(None)
-            except TypeError:
-                pass
-        self._video_recorder = None
-        self._video_recording_path = ""
-        if path:
-            self._last_video_path = path
-            self.controller.logs.append(f"video recording stopped: {path}")
-
-    def _video_recording_error(self, message: str) -> None:
-        message = message or "recorder error"
-        self._set_timelapse_notice(f"Video recording error: {message}")
-        self._stop_video_recording()
-        self._render()
 
     def _load_latest_picture_preview(self) -> None:
         files: list[Path] = []
@@ -1987,38 +1811,31 @@ class MainWindow(QMainWindow):
             latest = max(files, key=lambda path: path.stat().st_mtime)
         except OSError:
             return
-        image = QImage(str(latest))
+        image = _read_picture_preview(str(latest))
         if image.isNull():
             return
         with self._camera_image_lock:
             self._last_picture_image = image
             self._last_picture_path = str(latest)
 
-    def _has_camera_frame(self) -> bool:
-        with self._camera_image_lock:
-            return not self._camera_image.isNull()
+    def _begin_test_capture(self) -> None:
+        settings = self._timelapse_settings()
 
-    def _wait_for_camera_frame(self, timeout_s: float = 2.0) -> bool:
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self._has_camera_frame():
-                return True
-            QCoreApplication.processEvents()
-            time.sleep(0.02)
-        return self._has_camera_frame()
+        def capture() -> None:
+            try:
+                self.timelapse_service.test_capture(settings, clear_stop=False)
+            finally:
+                self.photo_finished.emit()
 
-    def _run_capture_with_events(self, settings: TimelapseSettings) -> bool:
-        result = {"ok": False}
+        self.timelapse_service.prepare_test_capture()
+        self._photo_thread = threading.Thread(target=capture, name="MicroplaiteTestCapture", daemon=True)
+        self._photo_thread.start()
 
-        def worker() -> None:
-            result["ok"] = self.timelapse_service.test_capture(settings)
-
-        thread = threading.Thread(target=worker, name="MicroplaiteTestCapture", daemon=True)
-        thread.start()
-        while thread.is_alive():
-            QCoreApplication.processEvents()
-            time.sleep(0.02)
-        return result["ok"]
+    def _finish_test_capture(self) -> None:
+        self._photo_thread = None
+        if self._camera_mode == "test_capture":
+            self._stop_camera("Test capture camera stopped", "test capture camera stopped")
+        self._render()
 
     def _refresh_camera_previews(self) -> None:
         self._render_preview_badges()
@@ -2061,7 +1878,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(self.PAGE_RECIPES)
 
     def _start_pid(self) -> None:
-        self.controller.start_pid()
+        self.controller.start_pid(target_c=self._display_target_c())
         if self.controller.state.connected:
             self.controller.start_live_updates()
         self._render()
@@ -2077,10 +1894,10 @@ class MainWindow(QMainWindow):
     def _stop(self) -> None:
         self.controller.cancel_pump_updates()
         self.controller.cancel_recipe()
-        self.timelapse_service.stop()
-        self._stop_live_video()
-        self.controller.timelapse_neopixel_off()
         self.controller.stop()
+        self._stop_camera("Camera stopped")
+        self.timelapse_service.set_live_running(False)
+        self.timelapse_service.stop(wait=False)
         self._render()
 
     def _clear_error(self) -> None:
@@ -2092,10 +1909,14 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _reconnect(self) -> None:
-        self.controller.reconnect()
+        self.controller.request_reconnect()
         self._render()
 
     def _poll_serial(self) -> None:
+        now = time.monotonic()
+        if self._last_tick_at is not None and now - self._last_tick_at > GUI_STALL_WARNING_S:
+            LOGGER.warning("GUI thread was blocked for %.1f s", now - self._last_tick_at)
+        self._last_tick_at = now
         self.controller.poll_serial()
         self._render()
 
@@ -2112,8 +1933,11 @@ class MainWindow(QMainWindow):
         try:
             self.controller.start_recipe(self._selected_recipe)
         except RecipeExecutionError as exc:
+            self._show_recipe_progress = False
             self.recipe_state_label.setText("Error")
             self.recipe_error_label.setText(str(exc))
+        else:
+            self._show_recipe_progress = True
         self._render()
 
     def _stop_recipe(self) -> None:
@@ -2121,10 +1945,17 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _nudge_target(self, delta: float) -> None:
-        target = max(0.0, min(THERMAL_TEST_MAX_TARGET_C, self.controller.state.target_c + delta))
-        self.controller.set_target_from_ui(target)
+        target = self._display_target_c() + delta
+        self._manual_target_c = round(max(0.0, min(self.controller.max_target_c, target)), 2)
+        self.controller.set_target_from_ui(self._manual_target_c)
         self._save_preferences()
         self._render()
+
+    def _display_target_c(self) -> float:
+        state = self.controller.state
+        if state.mode != "IDLE" or self.controller.recipe_progress.state is RecipeRunState.RUNNING:
+            return state.target_c
+        return self._manual_target_c
 
     def _unsupported_action(self, action) -> None:
         action()
@@ -2133,10 +1964,8 @@ class MainWindow(QMainWindow):
     def _apply_preferences(self, preferences: UserPreferences) -> None:
         self._loading_preferences = True
         try:
-            if self.controller.state.connected:
-                self.controller.set_target_from_ui(preferences.target_c)
-            else:
-                self.controller.state.target_c = preferences.target_c
+            # No HEATER_SET_TARGET at startup: START PID sends the target itself.
+            self.controller.state.target_c = preferences.target_c
             self.controller.state.pump.target_rpm = preferences.pump_target_rpm
             if not getattr(self.controller.client, "requires_active_session", False):
                 self.controller.state.neopixel.enabled = preferences.neopixel_enabled
@@ -2165,7 +1994,7 @@ class MainWindow(QMainWindow):
     def _collect_preferences(self) -> UserPreferences:
         interval_unit = "minutes" if int(self.interval_unit.currentData()) == 60 else "seconds"
         return UserPreferences(
-            target_c=round(float(self.controller.state.target_c), 2),
+            target_c=self._manual_target_c,
             pump_target_rpm=round(float(self.controller.state.pump.target_rpm), 1),
             neopixel_enabled=bool(self.controller.state.neopixel.enabled),
             neopixel_brightness_percent=int(self.controller.state.neopixel.brightness_percent),
@@ -2301,32 +2130,25 @@ class MainWindow(QMainWindow):
         if message:
             self.controller.logs.append(message)
 
-    def _start_timelapse_camera(self) -> bool:
-        snap = self.timelapse_service.snapshot()
-        if snap.live_running or self._camera_mode == "live":
-            self._set_timelapse_notice("Stop live video before starting timelapse")
-            return False
-        if self._camera_active():
-            return self._camera_mode == "timelapse"
-        if self._start_usb_camera("timelapse"):
-            return True
-        self._set_timelapse_notice("Camera unavailable; timelapse not started")
-        return False
+    def _log_timelapse(self, message: str) -> None:
+        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.controller.logs.append(f"{timestamp} [Timelapse] {message}")
 
     def _start_timelapse(self) -> None:
-        self._timelapse_notice = ""
-        if not self._start_timelapse_camera():
-            self._render()
-            return
-        started = self.timelapse_service.start(self._timelapse_settings())
-        if not started and self._camera_mode == "timelapse":
-            self._stop_camera("Timelapse camera stopped", "timelapse camera stopped")
+        if self._camera_mode != "idle" or self._camera_active():
+            self._set_timelapse_notice("Stop the current camera operation before starting timelapse")
+        else:
+            self._timelapse_notice = ""
+            self._pending_timelapse = self._timelapse_settings()
+            if not self._start_usb_camera("timelapse"):
+                self._pending_timelapse = None
+                self._set_timelapse_notice("Camera unavailable; timelapse not started")
         self._render()
 
     def _stop_timelapse(self) -> None:
-        self.timelapse_service.stop()
         if self._camera_mode == "timelapse":
             self._stop_camera("Timelapse camera stopped", "timelapse camera stopped")
+        self.timelapse_service.stop(wait=False)
         self._timelapse_notice = ""
         self._render()
 
@@ -2349,15 +2171,7 @@ class MainWindow(QMainWindow):
             self._set_timelapse_notice("Camera unavailable; test capture not started")
             self._render()
             return
-        try:
-            if not self._wait_for_camera_frame():
-                self._set_timelapse_notice("No camera frame received; test capture cancelled")
-                return
-            self._run_capture_with_events(self._timelapse_settings())
-        finally:
-            if self._camera_mode == "test_capture":
-                self._stop_camera("Test capture camera stopped", "test capture camera stopped")
-            self._render()
+        self._render()
 
     def _start_live_video(self) -> None:
         snap = self.timelapse_service.snapshot()
@@ -2370,15 +2184,7 @@ class MainWindow(QMainWindow):
                 self._set_timelapse_notice("Stop timelapse before starting live video")
             self._render()
             return
-        if self._camera_active() and self._camera_mode == "live":
-            if self.timelapse_service.set_live_running(True):
-                self._timelapse_notice = ""
-                self._live_neopixel_on()
-            self._render()
-            return
-        if self._camera_active():
-            self._set_timelapse_notice("Camera already active")
-            self._render()
+        if self._camera_mode != "idle" or self._camera_active():
             return
         video_destination: Path | None = None
         if self._video_recording_enabled():
@@ -2388,17 +2194,11 @@ class MainWindow(QMainWindow):
                 self._set_timelapse_notice(str(exc))
                 self._render()
                 return
-        if self._start_usb_camera("live", require_qt_recorder=video_destination is not None):
-            if video_destination is not None and not self._start_video_recording(video_destination):
-                self._stop_camera("Live video stopped")
-                self.timelapse_service.set_live_running(False)
-                self._render()
-                return
-            if self.timelapse_service.set_live_running(True):
-                self._timelapse_notice = ""
-                self._live_neopixel_on()
+        self._timelapse_notice = ""
+        self._live_light_started = False
+        if self._start_usb_camera("live", video_destination):
+            self.timelapse_service.set_live_running(True)
         else:
-            self.timelapse_service.set_live_running(False)
             self._set_timelapse_notice("Camera unavailable; live video not started")
         self._render()
 
@@ -2606,13 +2406,11 @@ class MainWindow(QMainWindow):
 
     def _render_recipe(self) -> None:
         progress = self.controller.recipe_progress
-        if progress.recipe_name:
-            self.recipe_name_label.setText(progress.recipe_name)
-        self.recipe_step_label.setText(progress.current_step or "-")
-        self.recipe_progress_label.setText(
-            f"step {progress.step_number} / {progress.total_steps}"
-        )
-        if self._selected_recipe is not None or progress.recipe_name:
+        if self._show_recipe_progress:
+            self.recipe_step_label.setText(progress.current_step or "-")
+            self.recipe_progress_label.setText(
+                f"step {progress.step_number} / {progress.total_steps}"
+            )
             self.recipe_state_label.setText(progress.state.value)
             self.recipe_error_label.setText(progress.error)
         running = progress.state is RecipeRunState.RUNNING
@@ -2641,13 +2439,23 @@ class MainWindow(QMainWindow):
             }[status]
             self._set_object_name(pill, object_name)
 
+    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
+        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+        requires_session = bool(
+            getattr(self.controller.client, "requires_active_session", False)
+        )
+        if state.connected and (not requires_session or state.session_state == "READY"):
+            return state.temp_c, state.sensor_valid
+        return None, None
+
     def _render_home(self, state: AppState) -> None:
-        self.home_temp_value.setText(_temp(state.temp_c))
-        self.home_setpoint.setText(_temp(state.target_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.home_temp_value.setText(_temp(temp_c))
+        self.home_setpoint.setText(_temp(self._display_target_c()))
         self.home_heater.setText(_percent(state.heater_output_percent))
         self.home_heater_bar.setValue(round(state.heater_output_percent))
-        self._set_dot(self.home_thermo_dot, bool(state.sensor_valid))
-        self.home_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.home_thermo_dot, bool(sensor_valid))
+        self.home_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         pump_status = _pump_status(state)
         self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
@@ -2656,47 +2464,50 @@ class MainWindow(QMainWindow):
         )
         if self.controller.logging_active:
             path = self.controller.logging_path
-            logging_status = f"Logging ON {path.name if path else ''}".rstrip()
+            logging_status = f"\nEnregistrement sous {path or ''}".rstrip()
             self.logs_button.setText("STOP LOGGING")
         elif self.controller.logging_error:
-            logging_status = self.controller.logging_error
+            logging_status = f"\n{self.controller.logging_error}"
             self.logs_button.setText("START LOGGING")
         else:
-            logging_status = "Logging OFF"
+            logging_status = "  |  Logging OFF"
             self.logs_button.setText("START LOGGING")
         self.bottom_status.setText(
             "Thermocouple {thermo}  |  Pump {pump}  |  Sensor {sensor}  |  "
-            "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}  |  {logging}".format(
-                thermo=_flag(state.sensor_valid, "OK", "Invalid"),
+            "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}{logging}".format(
+                thermo=_flag(sensor_valid, "OK", "Invalid"),
                 pump=pump_status.lower(),
-                sensor=_flag(state.sensor_valid, "OK", "Invalid"),
+                sensor=_flag(sensor_valid, "OK", "Invalid"),
                 fault=_flag(not state.fault if state.fault is not None else None, "OK", "Fault"),
                 gpio=_gpio(state.gpio14),
                 error=_error_text(state.last_error),
                 logging=logging_status,
             )
+            + "".join(f"\n{alarm}" for alarm in self.controller.alarms)
         )
-        self.logs_button.setToolTip(str(self.controller.logging_path or ""))
+        self.logs_button.setToolTip(self.controller.logging_error or str(self.controller.logging_path or ""))
 
     def _render_temperature(self, state: AppState) -> None:
-        self.temperature_temp_value.setText(_temp(state.temp_c))
-        self.temperature_target_value.setText(_temp(state.target_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.temperature_temp_value.setText(_temp(temp_c))
+        self.temperature_target_value.setText(_temp(self._display_target_c()))
         self.temperature_heater_value.setText(_percent(state.heater_output_percent))
-        self._set_dot(self.temperature_thermo_dot, bool(state.sensor_valid))
-        self.temperature_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.temperature_thermo_dot, bool(sensor_valid))
+        self.temperature_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
 
     def _render_thermal(self, state: AppState) -> None:
-        self.thermal_temp_value.setText(_temp(state.temp_c))
-        self.thermal_setpoint_value.setText(_temp(state.target_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.thermal_temp_value.setText(_temp(temp_c))
+        self.thermal_setpoint_value.setText(_temp(self._display_target_c()))
         self.thermal_heater_value.setText(_percent(state.heater_output_percent))
         self.thermal_heater_bar.setValue(round(state.heater_output_percent))
         self.thermal_mode_small.setText("PID running" if state.mode == "PID" else state.mode)
-        self.thermal_sensor.setText(_flag(state.sensor_valid, "OK", "Invalid"))
+        self.thermal_sensor.setText(_flag(sensor_valid, "OK", "Invalid"))
         self.thermal_fault.setText(_flag(not state.fault if state.fault is not None else None, "OK", "Fault"))
         self.thermal_gpio.setText(_gpio(state.gpio14))
         self.thermal_error.setText(_error_text(state.last_error))
-        self._set_dot(self.thermal_thermo_dot, bool(state.sensor_valid))
-        self.thermal_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.thermal_thermo_dot, bool(sensor_valid))
+        self.thermal_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         self.pid_values.setText(
             "Kp      {kp}\n"
             "Ki      {ki}\n"
@@ -2766,17 +2577,19 @@ class MainWindow(QMainWindow):
     def _render_timelapse(self) -> None:
         settings = self._timelapse_settings()
         snap = self.timelapse_service.snapshot(settings)
-        if self._camera_mode == "timelapse" and not snap.running and not snap.capture_in_progress:
-            self._stop_camera("Timelapse camera stopped", "timelapse camera stopped")
+        if (self._camera_mode == "timelapse" and self._pending_timelapse is None
+                and not snap.running and not snap.capture_in_progress):
+            self._stop_camera(snap.error or "Timelapse camera stopped")
             snap = self.timelapse_service.snapshot(settings)
         live_active = snap.live_running and self._camera_mode == "live"
-        status = snap.status
+        status = "storage error" if snap.storage_error else snap.status
         if snap.capture_in_progress:
             status = "capture in progress"
         elif live_active and not snap.running:
             status = "live video active"
         self._set_dot(self.home_timelapse_dot, snap.running or live_active)
-        self.home_timelapse_status.setText("Running" if snap.running else ("Live" if live_active else "Stopped"))
+        home_status = "Running" if snap.running else ("Live" if live_active else "Stopped")
+        self.home_timelapse_status.setText("Storage error" if snap.storage_error else home_status)
         self.home_timelapse_count.setText(str(snap.frames_captured))
         self.timelapse_path.setText(f"Path: {snap.storage_path}")
         self.timelapse_status.setText(status.title())
@@ -2788,10 +2601,11 @@ class MainWindow(QMainWindow):
             estimate = f"{snap.estimated_frames} images, ~{_bytes(snap.estimated_bytes)}"
         self.timelapse_estimate.setText(estimate)
         self.timelapse_last_file.setText(f"Last file: {snap.last_file or '-'}")
-        if settings.storage_mode == "external" and not snap.external_available:
+        message = snap.error if snap.storage_error else self._timelapse_notice or snap.error
+        if not message and settings.storage_mode == "external" and not snap.external_available:
             message = "External disk absent or not writable"
-        else:
-            message = self._timelapse_notice or snap.error
+        if not message and self._camera_mode != "idle":
+            message = self._camera_notice
         self.timelapse_error.setText(message)
 
         controls_enabled = not snap.running
@@ -2818,8 +2632,8 @@ class MainWindow(QMainWindow):
         ):
             widget.setEnabled(controls_enabled and not settings.infinite)
 
-        self.start_timelapse_button.setEnabled(controls_enabled and not live_active and self._camera_mode != "test_capture")
-        self.stop_timelapse_button.setEnabled(snap.running or snap.capture_in_progress)
+        self.start_timelapse_button.setEnabled(controls_enabled and self._camera_mode == "idle" and not self._camera_active())
+        self.stop_timelapse_button.setEnabled(snap.running or self._camera_mode == "timelapse")
         self.start_live_button.setEnabled(not live_active and not snap.running and self._camera_mode == "idle")
         self.stop_live_button.setEnabled(live_active)
         self.test_capture_button.setEnabled(
@@ -2852,13 +2666,14 @@ class MainWindow(QMainWindow):
         self.camera_record_video_check.setEnabled(not live_active and not snap.running and self._camera_mode == "idle")
         self.camera_video_storage_combo.setEnabled(not live_active and not snap.running and self._camera_mode == "idle")
         self._render_video_status()
-        self._render_preview_badges()
         self._render_camera_zoom()
-        self._paint_camera_image()
+        self._refresh_camera_previews()
 
     def _render_video_status(self) -> None:
-        if self._video_recorder is not None and self._video_recording_path:
-            text = f"Video: recording to {self._video_recording_path}"
+        if self._camera_mode == "live" and self._camera_notice:
+            text = self._camera_notice
+        elif self._camera_process.state == "recording" and self._camera_mode == "live":
+            text = "Video: recording"
         elif self._last_video_path:
             text = f"Last video: {self._last_video_path}"
         elif self._video_recording_enabled():
@@ -2871,7 +2686,7 @@ class MainWindow(QMainWindow):
         ):
             if label is not None:
                 label.setText(text)
-                label.setToolTip(self._video_recording_path or self._last_video_path)
+                label.setToolTip(self._last_video_path)
 
     def _render_preview_badges(self) -> None:
         text = self._preview_badge_text()
@@ -2881,19 +2696,19 @@ class MainWindow(QMainWindow):
         for label in (self.timelapse_camera_badge, self.camera_preview_badge):
             label.setText(text)
             label.setToolTip(tooltip)
-        self._render_dashboard_camera_preview()
 
     def _preview_badge_text(self) -> str:
-        if self._video_recorder is not None:
+        if self._camera_process.state == "recording" and self._camera_mode == "live":
             return "Recording"
         if self._camera_mode in {"live", "test_capture"}:
-            return "Live"
+            return {"opening": "Starting", "retry": "Reconnecting"}.get(self._camera_process.state, "Live")
         with self._camera_image_lock:
             if not self._last_picture_image.isNull():
                 return "Last picture"
         return "No image"
 
     def _render_plots(self, state: AppState) -> None:
+        target_c = self._display_target_c()
         history = list(state.temp_history)
         if not history and state.temp_c is not None:
             history = [(state.time_ms or 0, state.temp_c)]
@@ -2901,16 +2716,16 @@ class MainWindow(QMainWindow):
             first = history[0][0]
             xs = [(time_ms - first) / 1000 for time_ms, _ in history]
             ys = [temp for _, temp in history]
-            y_values = ys + [state.target_c]
+            y_values = ys + [target_c]
             low = min(y_values) - 1.0
             high = max(y_values) + 1.0
         else:
             xs, ys = [], []
-            low, high = state.target_c - 5, state.target_c + 5
+            low, high = target_c - 5, target_c + 5
         for curve in self._plot_curves:
             curve.setData(xs, ys)
         for target in self._target_lines:
-            target.setValue(state.target_c)
+            target.setValue(target_c)
         for plot in (self.home_temp_plot, self.temperature_plot, self.thermal_plot):
             plot.setYRange(low, high, padding=0)
             if xs:
@@ -2943,12 +2758,15 @@ class MainWindow(QMainWindow):
             self.timer.stop()
             for label, action in (
                 ("Preferences save", self._save_preferences),
+                ("Camera stop", lambda: self._stop_camera("Camera stopped")),
                 ("Timelapse stop", self.timelapse_service.stop),
-                ("Live video stop", self._stop_live_video),
                 ("NeoPixel stop", self.controller.timelapse_neopixel_off),
                 ("Controller shutdown", self.controller.shutdown),
             ):
                 self._run_close_action(label, action)
+        if self._camera_process.busy:
+            event.ignore()
+            return
         super().closeEvent(event)
 
 
@@ -3037,89 +2855,50 @@ def _bytes(value: int) -> str:
     return f"{amount:.1f} {units[index]}"
 
 
+def _describe_recipe_step(step: RecipeStep) -> str:
+    def number(value: float | None) -> str:
+        return str(value).removesuffix(".0")
+
+    match step.action:
+        case RecipeAction.SET_TEMPERATURE:
+            return f"Set temperature to {number(step.target_c)} °C"
+        case RecipeAction.HEATER_PID_ON:
+            return "Start PID heating"
+        case RecipeAction.HEATER_OFF:
+            return "Stop heating"
+        case RecipeAction.WAIT_TEMPERATURE:
+            return (
+                f"Wait for {number(step.target_c)} °C "
+                f"(±{number(step.tolerance_c)} °C, max {number(step.timeout_s)} s)"
+            )
+        case RecipeAction.WAIT:
+            return f"Wait {number(step.seconds)} s"
+        case RecipeAction.PUMP_START | RecipeAction.PUMP_SET_RPM:
+            assert step.rpm is not None
+            if step.rpm == 0:
+                return "Stop pump (0 rpm)"
+            direction = "CCW" if step.rpm < 0 else "CW"
+            action = "Start pump at" if step.action is RecipeAction.PUMP_START else "Set pump speed to"
+            return f"{action} {number(abs(step.rpm))} rpm ({direction})"
+        case RecipeAction.PUMP_STOP:
+            return "Stop pump"
+        case RecipeAction.PUMP_PRIME:
+            return "Prime pump"
+        case RecipeAction.NEOPIXEL:
+            state = "on" if step.enabled else "off"
+            return f"NeoPixel {state} · brightness {step.brightness}%"
+
+
 def _storage_label(mode: str) -> str:
     return "External disk" if mode == "external" else "Internal Raspberry Pi"
 
 
-def _picamera_capture_plan(picamera: object) -> tuple[tuple[int, int] | None, dict[str, object]]:
-    size = _picamera_sensor_resolution(picamera)
-    if size is None:
-        size = _picamera_pixel_array_size(picamera)
-    if size is None:
-        size = _largest_picamera_mode_size(picamera)
-    if size is None:
-        return None, {}
-    return size, {"output_size": size}
-
-
-def _picamera_sensor_resolution(picamera: object) -> tuple[int, int] | None:
-    return _valid_size(getattr(picamera, "sensor_resolution", None))
-
-
-def _picamera_pixel_array_size(picamera: object) -> tuple[int, int] | None:
-    properties = getattr(picamera, "camera_properties", {}) or {}
-    if not isinstance(properties, dict):
-        return None
-    return _valid_size(properties.get("PixelArraySize"))
-
-
-def _largest_picamera_mode_size(picamera: object) -> tuple[int, int] | None:
-    sizes: list[tuple[int, int]] = []
-    for mode in getattr(picamera, "sensor_modes", []) or []:
-        if not isinstance(mode, dict):
-            continue
-        size = _valid_size(mode.get("size"))
-        if size is not None:
-            sizes.append(size)
-    if not sizes:
-        return None
-    return max(sizes, key=lambda size: size[0] * size[1])
-
-
-def _picamera_modes_text(picamera: object) -> str:
-    sensor_resolution = _format_size(_picamera_sensor_resolution(picamera))
-    pixel_array = _format_size(_picamera_pixel_array_size(picamera))
-    mode_labels: list[str] = []
-    for mode in getattr(picamera, "sensor_modes", []) or []:
-        if not isinstance(mode, dict):
-            continue
-        label = _format_size(_valid_size(mode.get("size")))
-        parts = [label]
-        fmt = mode.get("format")
-        if fmt:
-            parts.append(str(fmt))
-        fps = mode.get("fps")
-        if fps:
-            parts.append(f"{fps}fps")
-        crop_limits = mode.get("crop_limits")
-        if crop_limits:
-            parts.append(f"crop={crop_limits}")
-        mode_labels.append(" ".join(parts))
-    modes = "; ".join(mode_labels) if mode_labels else "none"
-    return (
-        "Picamera2 properties: "
-        f"sensor_resolution={sensor_resolution}, "
-        f"PixelArraySize={pixel_array}, "
-        f"sensor_modes={modes}"
-    )
-
-
-def _valid_size(value: object) -> tuple[int, int] | None:
-    try:
-        if not value or len(value) != 2:  # type: ignore[arg-type]
-            return None
-        width, height = int(value[0]), int(value[1])  # type: ignore[index]
-    except (TypeError, ValueError):
-        return None
-    if width <= 0 or height <= 0:
-        return None
-    return width, height
-
-
-def _format_size(size: tuple[int, int] | None) -> str:
-    if size is None:
-        return "unknown"
-    return f"{size[0]}x{size[1]}"
+def _read_picture_preview(path: str) -> QImage:
+    reader = QImageReader(path)
+    size = reader.size()
+    if size.isValid():
+        reader.setScaledSize(size.scaled(QSize(640, 480), Qt.AspectRatioMode.KeepAspectRatio))
+    return reader.read()
 
 
 def _clamp_float(value: float, minimum: float, maximum: float) -> float:
@@ -3128,37 +2907,3 @@ def _clamp_float(value: float, minimum: float, maximum: float) -> float:
 
 def _clamp_int(value: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, value))
-
-
-def _qimage_from_rgb_array(array: object) -> QImage:
-    shape = getattr(array, "shape", ())
-    if len(shape) != 3:
-        return QImage()
-    height, width, channels = int(shape[0]), int(shape[1]), int(shape[2])
-    if width <= 0 or height <= 0 or channels < 3:
-        return QImage()
-    rgb = array[:, :, :3].copy()
-    stride = int(rgb.strides[0])
-    return QImage(rgb.data, width, height, stride, QImage.Format.Format_RGB888).copy()
-
-
-def _best_camera_format(formats: list[QCameraFormat]) -> QCameraFormat | None:
-    valid = [camera_format for camera_format in formats if not camera_format.isNull()]
-    if not valid:
-        return None
-    four_three = [camera_format for camera_format in valid if _is_four_three(camera_format)]
-    candidates = four_three or valid
-    return max(candidates, key=_camera_format_score)
-
-
-def _is_four_three(camera_format: QCameraFormat) -> bool:
-    size = camera_format.resolution()
-    height = size.height()
-    if height <= 0:
-        return False
-    return abs((size.width() / height) - (4 / 3)) < 0.02
-
-
-def _camera_format_score(camera_format: QCameraFormat) -> tuple[int, float]:
-    size = camera_format.resolution()
-    return (size.width() * size.height(), camera_format.maxFrameRate())

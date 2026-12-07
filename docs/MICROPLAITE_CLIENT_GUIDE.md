@@ -16,10 +16,16 @@ L'application détecte d'abord les ports USB ESP32, puis utilise `/dev/serial0`
 en dernier recours. Si l'ESP32 n'est pas disponible, l'interface reste ouverte
 et affiche `DISCONNECTED` ou `LOST`.
 
-Après avoir connecté ou reconnecté le câble USB, appuyer sur `RECONNECT`. Cette
-action ouvre une nouvelle session, exécute PING, STATUS et SYNC, puis démarre le
-heartbeat. Elle ne redémarre ni la pompe, ni le chauffage, ni une recette. Il
-n'existe pas de reconnexion ou de reprise automatique.
+L'application rouvre la session seule après 5 s, 10 s, 30 s, puis toutes les
+60 s, tant que la liaison n'est pas revenue. `RECONNECT` fait la même chose
+immédiatement. Une reconnexion ouvre une nouvelle session, exécute PING, STATUS
+et SYNC, puis démarre le heartbeat. Elle ne redémarre ni la pompe, ni le
+chauffage, ni la NeoPixel, ni une recette : l'ESP32 les a coupés après 3 s sans
+heartbeat, et seul l'opérateur les relance.
+
+La ligne d'état affiche « ESP32 link lost at … » avec la date et l'heure de la
+perte, puis l'heure du rétablissement. Ce message reste affiché jusqu'à
+`CLEAR ERROR` ou au redémarrage du chauffage.
 
 ## Arrêt global et fermeture
 
@@ -119,17 +125,29 @@ L'application exige au moins 50 Mio libres.
 
 ## Logging CSV
 
-Le bouton de logging crée un fichier UTF-8 directement exploitable par Excel,
-LibreOffice ou pandas dans :
+Le bouton **Start Logging** enregistre automatiquement un fichier CSV UTF-8
+sur la clé USB, directement exploitable dans Excel, LibreOffice ou pandas.
+Voici le chemin utilisé par le Raspberry Pi avec la clé KINGSTON1.
 
 ```text
-~/MicroplaiteData/logs/microplaite_YYYY-MM-DD_HHMMSS.csv
+/media/nayo/KINGSTON1/Microplaite/logs/microplaite_YYYY-MM-DD_HHMMSS.csv
 ```
+
+Si aucune clé USB n'est montée, l'interface affiche « Pas de clé USB détectée ».
 
 Une ligne est écrite pour chaque STATUS V2 déjà reçu; aucune seconde boucle STATUS
 n'est créée. Arrêter le logging avant de retirer un support. LOST et la fermeture
-flushent et ferment le fichier. Le diagnostic d'autostart est conservé dans
+flushent et ferment le fichier. Après un LOST, le logging reprend dans un nouveau
+fichier dès que la liaison est rétablie. Le diagnostic d'autostart est conservé dans
 `~/MicroplaiteData/logs/autostart.log`.
+
+Si l'application plante, systemd la relance au bout de 10 s et elle affiche
+« Application restarted after an unexpected stop ». Après un redémarrage ou une
+coupure de courant du Raspberry Pi, elle affiche « Raspberry Pi restarted
+(reboot or power loss) ». Dans les deux cas, le message est horodaté, le logging
+reprend s'il était actif, et ni le chauffage, ni la pompe, ni une recette ne
+redémarrent. Le message reste affiché jusqu'à
+`CLEAR ERROR` ou au redémarrage du chauffage.
 
 ## Recettes
 

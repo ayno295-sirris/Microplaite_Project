@@ -13,3 +13,4 @@ if str(SRC_ROOT) not in sys.path:
 @pytest.fixture(autouse=True)
 def isolate_preferences(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MICROPLAITE_PREFERENCES_PATH", str(tmp_path / "preferences.json"))
+    monkeypatch.setenv("MICROPLAITE_LOG_DIR", str(tmp_path / "logs"))
