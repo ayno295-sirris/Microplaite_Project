@@ -134,6 +134,22 @@ class AppController:
         if self._run_marker is not None:
             self._run_marker.write(logging_wanted=self.logging_active or self._resume_logging)
 
+    def request_reconnect(self) -> AppState:
+        """RECONNECT button: reopen the session in the background, now.
+
+        Closing and reopening the port takes several seconds; the GUI thread must
+        keep rendering and consuming STATUS meanwhile.
+        """
+        if self._auto_reconnect_thread is not None:
+            LOGGER.info("Operator reconnect ignored: reconnect already in progress")
+            return self.state
+        if not callable(getattr(self.client, "reconnect_session", None)):
+            return self.reconnect()
+        LOGGER.info("Operator requested ESP32 reconnect")
+        self._auto_reconnect_at = time.monotonic()
+        self._service_auto_reconnect()
+        return self.state
+
     @property
     def link_alarm(self) -> str:
         """Timestamped ESP32 link loss, kept until the operator acknowledges it."""
@@ -1039,6 +1055,12 @@ class AppController:
     def _call_message(
         self, action: Callable[[], ParsedMessage], *, allow_cancelled_recipe: bool = False
     ) -> ParsedMessage | None:
+        if self._auto_reconnect_thread is not None:
+            # The reconnect thread holds the port for seconds. Without a session the
+            # ESP32 has already stopped its outputs, so do not freeze the GUI waiting.
+            self.state.last_message = "ESP32 reconnect in progress"
+            self.logs.append(self.state.last_message)
+            return None
         try:
             with self._client_lock:
                 if not allow_cancelled_recipe and self._recipe_runner.command_cancelled:

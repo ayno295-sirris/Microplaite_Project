@@ -2080,6 +2080,8 @@ def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
     window.reconnect_button.click()
     app.processEvents()
 
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+    window._render()
     assert session.stop_calls == 1
     assert session.open_calls == 2
     assert controller.state.connected is True
@@ -2105,3 +2107,51 @@ def test_stop_is_operational_again_after_manual_reconnect() -> None:
     controller.stop()
 
     assert client.calls == [("stop",)]
+
+
+class BlockingSession(RecordingSession):
+    def __init__(self, client: RecordingV2Client) -> None:
+        super().__init__(client)
+        self.release = threading.Event()
+        self.opening = threading.Event()
+
+    def open(self) -> V2Status:
+        if self.open_calls:
+            self.opening.set()
+            assert self.release.wait(5)
+        return super().open()
+
+
+def test_operator_reconnect_runs_in_background_and_refuses_commands_meanwhile() -> None:
+    client = RecordingV2Client()
+    session = BlockingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    session.state = SessionState.LOST
+    controller.poll_serial()
+
+    started = time.monotonic()
+    controller.request_reconnect()
+    assert session.opening.wait(2)
+    client.calls.clear()
+    controller.stop()
+
+    assert time.monotonic() - started < 0.5
+    assert controller.state.last_message == "ESP32 reconnect in progress"
+    assert client.calls == []
+    session.release.set()
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+
+
+def test_late_gui_tick_is_logged(caplog) -> None:
+    controller, _client, _session = _ready_controller()
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+    window._last_tick_at = time.monotonic() - 1.5
+
+    with caplog.at_level("WARNING"):
+        window._poll_serial()
+    app.processEvents()
+
+    assert "GUI thread was blocked for 1.5 s" in caplog.text

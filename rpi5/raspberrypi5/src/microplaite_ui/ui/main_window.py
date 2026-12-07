@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -63,6 +64,9 @@ from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
 LOGGER = logging.getLogger(__name__)
+# The ESP32 session is LOST when the GUI consumes no STATUS for 2 s. A late UI tick
+# is logged so a freeze can be traced to what the operator was doing.
+GUI_STALL_WARNING_S = 1.0
 
 
 class ClickableCard(QFrame):
@@ -287,6 +291,7 @@ class MainWindow(QMainWindow):
         self._apply_preferences(preferences)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_serial)
+        self._last_tick_at: float | None = None
         self.timer.start(DEFAULT_LOG_PERIOD_MS)
 
     def _build(self) -> None:
@@ -1892,7 +1897,7 @@ class MainWindow(QMainWindow):
         self.controller.stop()
         self._stop_camera("Camera stopped")
         self.timelapse_service.set_live_running(False)
-        self.timelapse_service.stop()
+        self.timelapse_service.stop(wait=False)
         self._render()
 
     def _clear_error(self) -> None:
@@ -1904,10 +1909,14 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _reconnect(self) -> None:
-        self.controller.reconnect()
+        self.controller.request_reconnect()
         self._render()
 
     def _poll_serial(self) -> None:
+        now = time.monotonic()
+        if self._last_tick_at is not None and now - self._last_tick_at > GUI_STALL_WARNING_S:
+            LOGGER.warning("GUI thread was blocked for %.1f s", now - self._last_tick_at)
+        self._last_tick_at = now
         self.controller.poll_serial()
         self._render()
 
@@ -2139,7 +2148,7 @@ class MainWindow(QMainWindow):
     def _stop_timelapse(self) -> None:
         if self._camera_mode == "timelapse":
             self._stop_camera("Timelapse camera stopped", "timelapse camera stopped")
-        self.timelapse_service.stop()
+        self.timelapse_service.stop(wait=False)
         self._timelapse_notice = ""
         self._render()
 

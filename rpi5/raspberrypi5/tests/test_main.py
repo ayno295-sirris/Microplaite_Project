@@ -1108,7 +1108,7 @@ def test_global_stop_sends_hardware_stop_before_camera_cleanup(
     order: list[str] = []
 
     controller.cancel_recipe = lambda reason="Stopped by operator": order.append("cancel")
-    window.timelapse_service.stop = lambda: order.append("timelapse")
+    window.timelapse_service.stop = lambda **_: order.append("timelapse")
     window._stop_camera = lambda *_: order.append("camera")
     controller.stop = lambda: order.append("hardware_stop")
 

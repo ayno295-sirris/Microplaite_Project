@@ -25,6 +25,10 @@ from microplaite_ui.services.storage import (
 
 INTERNAL_STORAGE = INTERNAL_TIMELAPSE_STORAGE
 STORAGE_CHECK_INTERVAL_S = 1.0
+# The GUI renders at 5 Hz. Mount detection and free space touch the USB key and
+# can block for seconds if it stalls, so they run in a background thread and the
+# GUI shows the last result, refreshed at most this often.
+STORAGE_INFO_REFRESH_S = 5.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -94,6 +98,9 @@ class TimelapseService:
         self._snapshot = TimelapseSnapshot()
         self._metadata: _Metadata | None = None
         self._settings = TimelapseSettings()
+        self._storage_info: dict[str, tuple[Path, bool, int]] = {}
+        self._storage_info_at = 0.0
+        self._storage_info_thread: threading.Thread | None = None
 
     def snapshot(self, settings: TimelapseSettings | None = None) -> TimelapseSnapshot:
         with self._lock:
@@ -103,13 +110,47 @@ class TimelapseService:
                 # The worker owns storage checks during capture, including disconnects.
                 snap.external_available = True
             else:
-                path = self.resolve_storage_path(settings.storage_mode)
-                snap.storage_path = str(path)
-                snap.external_available = settings.storage_mode == "external" and path != Path("/media")
-                snap.disk_free_bytes = self.free_bytes(path) if path != Path("/media") else 0
+                info = self._cached_storage_info(settings.storage_mode)
+                if info is None:
+                    # Not measured yet: do not report a missing disk for one render.
+                    snap.external_available = True
+                else:
+                    path, snap.external_available, snap.disk_free_bytes = info
+                    snap.storage_path = str(path)
             snap.estimated_frames = self.estimate_frames(settings)
             snap.estimated_bytes = snap.estimated_frames * 2_000_000
         return snap
+
+    def _cached_storage_info(self, mode: str) -> tuple[Path, bool, int] | None:
+        with self._lock:
+            info = self._storage_info.get(mode)
+            due = info is None or time.monotonic() - self._storage_info_at >= STORAGE_INFO_REFRESH_S
+            if not due or self._storage_info_thread is not None:
+                return info
+            thread = threading.Thread(
+                target=self._refresh_storage_info,
+                args=(mode,),
+                name="MicroplaiteStorageInfo",
+                daemon=True,
+            )
+            self._storage_info_thread = thread
+        thread.start()
+        return info
+
+    def _refresh_storage_info(self, mode: str) -> None:
+        info = None
+        try:
+            path = self.resolve_storage_path(mode)
+            absent = path == Path("/media")
+            info = (path, mode == "external" and not absent, 0 if absent else self.free_bytes(path))
+        except Exception as exc:  # noqa: BLE001 - reported, the GUI keeps the last value
+            self._append_log(f"storage check failed: {exc!r}", logging.WARNING)
+        finally:
+            with self._lock:
+                if info is not None:
+                    self._storage_info[mode] = info
+                self._storage_info_at = time.monotonic()
+                self._storage_info_thread = None
 
     def set_live_running(self, running: bool) -> bool:
         with self._lock:
@@ -183,10 +224,19 @@ class TimelapseService:
         self._thread.start()
         return True
 
-    def stop(self) -> None:
+    def stop(self, *, wait: bool = True) -> None:
+        """Stop the timelapse; wait=False returns at once for the GUI thread.
+
+        The worker turns the NeoPixel off and marks the snapshot stopped when it
+        ends, so the GUI never waits for a capture in progress.
+        """
         self._stop_event.set()
         thread = self._thread
         if thread and thread.is_alive():
+            if not wait:
+                self._set_snapshot(status="stopping")
+                self._append_log("timelapse stop requested")
+                return
             thread.join(timeout=2.0)
         self._safe_neopixel_off()
         self._set_snapshot(running=False, capture_in_progress=False, status="stopped")
