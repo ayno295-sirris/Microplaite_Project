@@ -39,7 +39,6 @@ from microplaite_ui.config import (
     DEFAULT_LOG_PERIOD_MS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
-    THERMAL_TEST_MAX_TARGET_C,
 )
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState, derive_system_status
@@ -1938,7 +1937,7 @@ class MainWindow(QMainWindow):
 
     def _nudge_target(self, delta: float) -> None:
         target = self._display_target_c() + delta
-        self._manual_target_c = round(max(0.0, min(THERMAL_TEST_MAX_TARGET_C, target)), 2)
+        self._manual_target_c = round(max(0.0, min(self.controller.max_target_c, target)), 2)
         self.controller.set_target_from_ui(self._manual_target_c)
         self._save_preferences()
         self._render()

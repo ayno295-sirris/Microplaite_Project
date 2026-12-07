@@ -161,8 +161,16 @@ class AppController:
             self._call(self.client.status)
         return self.state
 
+    @property
+    def max_target_c(self) -> float:
+        """Setpoint ceiling: never above what the flashed ESP32 reports it accepts."""
+        reported = self.state.max_target_c
+        if reported is None:
+            return THERMAL_TEST_MAX_TARGET_C
+        return min(THERMAL_TEST_MAX_TARGET_C, reported)
+
     def set_target_from_ui(self, temp_c: float) -> AppState:
-        self.state.target_c = max(0.0, min(THERMAL_TEST_MAX_TARGET_C, float(temp_c)))
+        self.state.target_c = max(0.0, min(self.max_target_c, float(temp_c)))
         if not self._activation_allowed():
             return self._reject_activation()
         return self._call(lambda: self.client.set_target(self.state.target_c))

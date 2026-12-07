@@ -39,6 +39,7 @@ _STATUS_FIELDS = (
     "comm_state",
     "session_active",
     "heartbeat_age_ms",
+    "max_target_c",
 )
 
 
@@ -245,6 +246,8 @@ class V2UiClient(Esp32Client):
         }
         fields["pump_bidirectional_supported"] = status.pump_bidirectional_supported
         fields["pump_direction"] = status.pump_direction
+        if status.emergency_cutoff_c is not None:
+            fields["safety_limit"] = status.emergency_cutoff_c
         fields["session_state"] = self.session_state
         return ParsedMessage(ok=True, is_status=True, fields=fields, raw="V2 STATUS")
 

@@ -138,10 +138,15 @@ class V2Session:
                 self._heartbeat_thread = None
             raise
         LOGGER.info(
-            "V2 session READY: esp32 uptime_ms=%s system_state=%s safety=%s",
+            "V2 session READY: esp32 uptime_ms=%s system_state=%s safety=%s "
+            "thermal_test_mode=%s max_target_c=%s warning_temp_c=%s emergency_cutoff_c=%s",
             status.uptime_ms,
             status.system_state,
             status.safety,
+            status.thermal_test_mode,
+            status.max_target_c,
+            status.warning_temp_c,
+            status.emergency_cutoff_c,
         )
         return status
 

@@ -91,6 +91,10 @@ def _status_response(request_id: int) -> bytes:
         "comm_state": "WAIT_SYNC",
         "session_active": False,
         "heartbeat_age_ms": 0,
+        "thermal_test_mode": True,
+        "max_target_c": 60,
+        "warning_temp_c": 60,
+        "emergency_cutoff_c": 62,
     }
     return json.dumps(payload, separators=(",", ":")).encode() + b"\n"
 
@@ -130,6 +134,22 @@ def test_open_performs_handshake_in_order_and_becomes_ready() -> None:
         assert session.heartbeat_running is True
     finally:
         session.stop()
+
+
+def test_ready_log_records_the_esp32_thermal_profile(caplog) -> None:
+    session = V2Session(V2Client(SessionTransport()), heartbeat_period_s=10.0)
+
+    try:
+        with caplog.at_level("INFO", logger=v2_session.LOGGER.name):
+            session.open()
+    finally:
+        session.stop()
+
+    ready = [r.getMessage() for r in caplog.records if "V2 session READY" in r.getMessage()]
+    assert len(ready) == 1
+    assert "thermal_test_mode=True" in ready[0]
+    assert "max_target_c=60.0" in ready[0]
+    assert "emergency_cutoff_c=62.0" in ready[0]
 
 
 def test_default_heartbeat_waits_500_ms_before_sending() -> None:

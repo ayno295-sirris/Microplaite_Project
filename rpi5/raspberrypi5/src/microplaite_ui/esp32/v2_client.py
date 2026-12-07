@@ -88,6 +88,10 @@ class V2Status:
     neopixel_brightness: int | None = None
     neopixel_keep_on: bool | None = None
     neopixel_auto_off_supported: bool | None = None
+    thermal_test_mode: bool | None = None
+    max_target_c: float | None = None
+    warning_temp_c: float | None = None
+    emergency_cutoff_c: float | None = None
 
     @property
     def confirmed_pump_running(self) -> bool | None:
@@ -145,6 +149,10 @@ class V2Status:
                 payload,
                 "neopixel_auto_off_supported",
             ),
+            thermal_test_mode=_optional_bool(payload, "thermal_test_mode"),
+            max_target_c=_optional_number(payload, "max_target_c"),
+            warning_temp_c=_optional_number(payload, "warning_temp_c"),
+            emergency_cutoff_c=_optional_number(payload, "emergency_cutoff_c"),
         )
 
 

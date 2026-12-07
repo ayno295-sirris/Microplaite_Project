@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from microplaite_ui.config import THERMAL_TEST_MAX_TARGET_C
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import normalize_pump_target_rpm
 from microplaite_ui.esp32.client import Esp32ClientError
@@ -1287,6 +1288,30 @@ def test_shutdown_stops_recipe_worker_before_closing_client_without_stop() -> No
 
     assert states_at_close == [RecipeRunState.STOPPED]
     assert ("stop",) not in client.calls
+
+
+def test_setpoint_is_bounded_by_the_esp32_reported_thermal_profile() -> None:
+    client = RecordingV2Client()
+    client.status_value = _status(max_target_c=37.5, emergency_cutoff_c=38.0)
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+
+    controller.set_target_from_ui(51.1)
+
+    assert controller.state.max_target_c == 37.5
+    assert controller.state.safety_limit == 38.0
+    assert controller.max_target_c == 37.5
+    assert controller.state.target_c == 37.5
+
+
+def test_setpoint_falls_back_to_config_limit_without_esp32_profile() -> None:
+    controller, _client, _session = _ready_controller()
+
+    controller.set_target_from_ui(99.0)
+
+    assert controller.state.max_target_c is None
+    assert controller.state.target_c == THERMAL_TEST_MAX_TARGET_C
 
 
 def test_v2_status_maps_all_ui_state_fields() -> None:

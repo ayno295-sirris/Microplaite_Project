@@ -338,6 +338,30 @@ def test_status_parses_known_fields_and_ignores_unknown_fields() -> None:
     assert status.neopixel_keep_on is False
     assert status.neopixel_auto_off_supported is True
     assert not hasattr(status, "future_field")
+    assert status.thermal_test_mode is None
+    assert status.max_target_c is None
+
+
+def test_status_parses_the_esp32_thermal_profile() -> None:
+    payload = {
+        "v": 2,
+        "id": 11,
+        "type": "STATUS",
+        "thermal_test_mode": True,
+        "max_target_c": 60,
+        "warning_temp_c": 60.0,
+        "emergency_cutoff_c": 62,
+    }
+    transport = MemoryTransport([(json.dumps(payload, separators=(",", ":")) + "\n").encode()])
+    client = V2Client(transport, initial_request_id=11)
+    client.open()
+
+    status = client.status()
+
+    assert status.thermal_test_mode is True
+    assert status.max_target_c == 60.0
+    assert status.warning_temp_c == 60.0
+    assert status.emergency_cutoff_c == 62.0
 
 
 def test_neopixel_keep_on_requires_strict_boolean() -> None:

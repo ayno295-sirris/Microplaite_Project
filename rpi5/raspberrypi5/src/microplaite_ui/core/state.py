@@ -40,6 +40,7 @@ class ThermalState:
     gpio14: str | bool | None = None
     heater_output_percent: float = 0.0
     safety_limit: float | None = None
+    max_target_c: float | None = None
     power_limit: float | None = None
     pid_limit: float | None = None
     kp: float | None = None
@@ -213,6 +214,14 @@ class AppState:
     @safety_limit.setter
     def safety_limit(self, value: float | None) -> None:
         self.thermal.safety_limit = value
+
+    @property
+    def max_target_c(self) -> float | None:
+        return self.thermal.max_target_c
+
+    @max_target_c.setter
+    def max_target_c(self, value: float | None) -> None:
+        self.thermal.max_target_c = value
 
     @property
     def power_limit(self) -> float | None:
