@@ -1,6 +1,7 @@
 #include "app/App.h"
 
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 
 #include "configSafety.h"
 #include "configSerial.h"
@@ -37,6 +38,18 @@ void App::begin()
     _serialCommands.begin(Serial);
     updateState();
     _supervision.begin(_state.temperatureAvailable);
+    startLoopWatchdog();
+}
+
+void App::startLoopWatchdog()
+{
+    // Armed last, so the bounded boot sequence above never counts against it.
+    // The Arduino loop task resets the watchdog after every loop() pass.
+    esp_task_wdt_init(LOOP_WATCHDOG_TIMEOUT_S, true);
+    enableLoopWDT();
+    if (esp_task_wdt_status(nullptr) != ESP_OK) {
+        Serial.println("ERROR LOOP_WATCHDOG_NOT_ARMED");
+    }
 }
 
 void App::update()
