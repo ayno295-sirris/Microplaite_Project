@@ -113,11 +113,15 @@ class AppController:
         previous = self._run_marker.previous_run()
         if previous is not None:
             now = datetime.now().astimezone()
+            if self._run_marker.pi_rebooted_since(previous):
+                cause = "Raspberry Pi restarted (reboot or power loss)"
+            else:
+                cause = "Application restarted after an unexpected stop"
             self._restart_alarm = (
-                f"Application restarted at {now:%Y-%m-%d %H:%M:%S} after an unexpected stop: "
+                f"{cause}, started at {now:%Y-%m-%d %H:%M:%S}: "
                 "heater and pump stay stopped until restarted"
             )
-            LOGGER.warning("Previous run did not shut down cleanly; outputs stay stopped")
+            LOGGER.warning("%s; outputs stay stopped", cause)
             if previous.get("logging") is True:
                 self.start_logging()
         self._write_run_marker()

@@ -141,10 +141,12 @@ flushent et ferment le fichier. Après un LOST, le logging reprend dans un nouve
 fichier dès que la liaison est rétablie. Le diagnostic d'autostart est conservé dans
 `~/MicroplaiteData/logs/autostart.log`.
 
-Si l'application s'arrête anormalement (plantage, coupure de courant), systemd la
-relance au bout de 10 s. Elle affiche alors « Application restarted at … » avec
-la date et l'heure, relance le logging s'il était actif, mais ne redémarre ni le
-chauffage, ni la pompe, ni une recette. Le message reste affiché jusqu'à
+Si l'application plante, systemd la relance au bout de 10 s et elle affiche
+« Application restarted after an unexpected stop ». Après un redémarrage ou une
+coupure de courant du Raspberry Pi, elle affiche « Raspberry Pi restarted
+(reboot or power loss) ». Dans les deux cas, le message est horodaté, le logging
+reprend s'il était actif, et ni le chauffage, ni la pompe, ni une recette ne
+redémarrent. Le message reste affiché jusqu'à
 `CLEAR ERROR` ou au redémarrage du chauffage.
 
 ## Recettes

@@ -1998,7 +1998,7 @@ def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
 
 
 def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) -> None:
-    marker = RunMarker(tmp_path / "microplaite-running.json")
+    marker = RunMarker(tmp_path / "microplaite-running.json", boot_id="boot-a")
     marker.write(logging_wanted=True)
     client = RecordingV2Client()
     session = RecordingSession(client)
@@ -2010,20 +2010,35 @@ def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) ->
     controller.open_connection()
 
     assert controller.logging_active is True
-    assert controller.alarms[0].startswith("Application restarted at ")
+    assert controller.alarms[0].startswith("Application restarted after an unexpected stop, ")
     assert not any(call[0] in _ACTUATOR_CALLS for call in client.calls)
-    assert marker.previous_run() == {"logging": True}
+    assert marker.previous_run() == {"logging": True, "boot_id": "boot-a"}
 
     controller.stop_logging()
-    assert marker.previous_run() == {"logging": False}
+    assert marker.previous_run() == {"logging": False, "boot_id": "boot-a"}
     controller.clear_error()
     assert controller.alarms == []
     controller.shutdown()
     assert marker.previous_run() is None
 
 
+def test_restart_after_pi_reboot_names_the_reboot(tmp_path) -> None:
+    path = tmp_path / "microplaite-running.json"
+    RunMarker(path, boot_id="boot-a").write(logging_wanted=False)
+    controller = AppController(
+        V2UiClient(RecordingSession(RecordingV2Client())),
+        status_logger=StatusCsvLogger(tmp_path / "csv"),
+        run_marker=RunMarker(path, boot_id="boot-b"),
+    )
+
+    controller.recover_previous_run()
+
+    assert controller.alarms[0].startswith("Raspberry Pi restarted (reboot or power loss), ")
+    assert controller.logging_active is False
+
+
 def test_clean_previous_run_starts_without_alarm_or_logging(tmp_path) -> None:
-    marker = RunMarker(tmp_path / "microplaite-running.json")
+    marker = RunMarker(tmp_path / "microplaite-running.json", boot_id="boot-a")
     controller = AppController(
         V2UiClient(RecordingSession(RecordingV2Client())),
         status_logger=StatusCsvLogger(tmp_path / "csv"),
@@ -2034,7 +2049,7 @@ def test_clean_previous_run_starts_without_alarm_or_logging(tmp_path) -> None:
 
     assert controller.alarms == []
     assert controller.logging_active is False
-    assert marker.previous_run() == {"logging": False}
+    assert marker.previous_run() == {"logging": False, "boot_id": "boot-a"}
 
 
 def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:

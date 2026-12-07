@@ -120,9 +120,12 @@ systemd restarts the GUI 10 s after a crash or a kill (`Restart=on-failure`). A
 normal close, `systemctl --user stop microplaite-control` and a second instance
 refused by the lock (exit code 2) are not restarted. The GUI keeps
 `~/MicroplaiteData/logs/microplaite-running.json` while it runs and removes it on
-a clean shutdown. Finding it at startup means the last run ended unexpectedly:
-the status line shows a timestamped restart alarm until `CLEAR ERROR` or a
-heater restart, and CSV logging resumes if it was active. The heater, the pump
+a clean shutdown. Finding it at startup means the last run did not close
+cleanly. A Pi reboot always leaves it, because the display closes before systemd
+stops the GUI; the boot id stored in the file tells a Pi reboot or power loss
+(`Raspberry Pi restarted`) from a GUI crash (`Application restarted after an
+unexpected stop`). The status line shows that timestamped alarm until
+`CLEAR ERROR` or a heater restart, and CSV logging resumes if it was active. The heater, the pump
 and recipes are never restarted.
 
 Autostart diagnostics are appended to
