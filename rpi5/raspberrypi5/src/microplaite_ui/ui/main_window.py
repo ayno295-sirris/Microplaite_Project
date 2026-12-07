@@ -2474,7 +2474,7 @@ class MainWindow(QMainWindow):
                 error=_error_text(state.last_error),
                 logging=logging_status,
             )
-            + (f"\n{self.controller.link_alarm}" if self.controller.link_alarm else "")
+            + "".join(f"\n{alarm}" for alarm in self.controller.alarms)
         )
         self.logs_button.setToolTip(self.controller.logging_error or str(self.controller.logging_path or ""))
 

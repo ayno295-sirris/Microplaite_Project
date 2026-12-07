@@ -19,6 +19,7 @@ from microplaite_ui.esp32.v2_client import V2Client
 from microplaite_ui.esp32.v2_serial_transport import SerialV2Transport
 from microplaite_ui.esp32.v2_session import V2Session
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
+from microplaite_ui.services.run_marker import RunMarker
 from microplaite_ui.ui.main_window import MainWindow
 
 LOGGER = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s"
 LOG_FILE_NAME = "microplaite.log"
 LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
 LOG_FILE_BACKUPS = 10
+RUN_MARKER_FILE_NAME = "microplaite-running.json"
 
 
 def create_v2_ui_client(
@@ -125,7 +127,10 @@ def run_gui(
     log_path = configure_logging()
     LOGGER.info("Starting Microplaite Control, application log: %s", log_path)
     selected_client = client or create_v2_ui_client(port)
-    controller = AppController(selected_client)
+    controller = AppController(
+        selected_client, run_marker=RunMarker(app_log_dir() / RUN_MARKER_FILE_NAME)
+    )
+    controller.recover_previous_run()
     if getattr(selected_client, "requires_active_session", False):
         controller.open_connection()
     window = MainWindow(controller)

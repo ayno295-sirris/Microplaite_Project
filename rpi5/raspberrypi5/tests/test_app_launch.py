@@ -6,6 +6,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,13 +40,13 @@ class _FakeWindow:
 def launch_fakes(monkeypatch: pytest.MonkeyPatch) -> tuple[list[_FakeWindow], object]:
     application = _FakeApplication(exit_code=17)
     windows: list[_FakeWindow] = []
-    controller = object()
+    controller = SimpleNamespace(recover_previous_run=lambda: None)
 
     monkeypatch.setattr(app_main, "QApplication", lambda _argv: application)
     monkeypatch.setattr(app_main, "_acquire_instance_lock", lambda: object())
     monkeypatch.setattr(app_main, "configure_logging", lambda: None)
     monkeypatch.setattr(app_main, "_close_on_sigterm", lambda _window: None)
-    monkeypatch.setattr(app_main, "AppController", lambda _client: controller)
+    monkeypatch.setattr(app_main, "AppController", lambda _client, **_kwargs: controller)
     monkeypatch.setattr(
         app_main,
         "MainWindow",

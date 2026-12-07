@@ -141,6 +141,12 @@ flushent et ferment le fichier. Après un LOST, le logging reprend dans un nouve
 fichier dès que la liaison est rétablie. Le diagnostic d'autostart est conservé dans
 `~/MicroplaiteData/logs/autostart.log`.
 
+Si l'application s'arrête anormalement (plantage, coupure de courant), systemd la
+relance au bout de 10 s. Elle affiche alors « Application restarted at … » avec
+la date et l'heure, relance le logging s'il était actif, mais ne redémarre ni le
+chauffage, ni la pompe, ni une recette. Le message reste affiché jusqu'à
+`CLEAR ERROR` ou au redémarrage du chauffage.
+
 ## Recettes
 
 Les recettes JSON se trouvent dans `~/MicroplaiteData/recipes/`. Sélectionner une

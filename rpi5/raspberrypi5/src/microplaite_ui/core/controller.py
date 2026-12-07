@@ -28,6 +28,7 @@ from microplaite_ui.services.recipe_runner import (
     RecipeStatusSample,
 )
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
+from microplaite_ui.services.run_marker import RunMarker
 from microplaite_ui.services.status_csv_logger import StatusCsvLogger
 
 LOGGER = logging.getLogger(__name__)
@@ -42,7 +43,12 @@ class AppController:
     # command; the last delay repeats until the link is back.
     AUTO_RECONNECT_DELAYS_S = (5.0, 10.0, 30.0, 60.0)
 
-    def __init__(self, client: Esp32Client, status_logger: StatusCsvLogger | None = None) -> None:
+    def __init__(
+        self,
+        client: Esp32Client,
+        status_logger: StatusCsvLogger | None = None,
+        run_marker: RunMarker | None = None,
+    ) -> None:
         self.client = client
         self.state = AppState(port=getattr(client, "port", ""), connected=False)
         self.logs: deque[str] = deque(maxlen=50)
@@ -68,6 +74,8 @@ class AppController:
         self._resume_logging = False
         self._link_lost_at: datetime | None = None
         self._link_restored_at: datetime | None = None
+        self._run_marker = run_marker
+        self._restart_alarm = ""
 
     def open_connection(self) -> AppState:
         self._cancel_pump_automation()
@@ -93,6 +101,34 @@ class AppController:
         if self.state.connected and self.state.session_state == "READY":
             self._link_restored()
         return self.state
+
+    def recover_previous_run(self) -> None:
+        """At startup: report a run that ended without a clean shutdown.
+
+        Only CSV logging is resumed. The ESP32 stopped the heater and the pump
+        3 s after the last HEARTBEAT; they stay stopped until the operator acts.
+        """
+        if self._run_marker is None:
+            return
+        previous = self._run_marker.previous_run()
+        if previous is not None:
+            now = datetime.now().astimezone()
+            self._restart_alarm = (
+                f"Application restarted at {now:%Y-%m-%d %H:%M:%S} after an unexpected stop: "
+                "heater and pump stay stopped until restarted"
+            )
+            LOGGER.warning("Previous run did not shut down cleanly; outputs stay stopped")
+            if previous.get("logging") is True:
+                self.start_logging()
+        self._write_run_marker()
+
+    @property
+    def alarms(self) -> list[str]:
+        return [alarm for alarm in (self._restart_alarm, self.link_alarm) if alarm]
+
+    def _write_run_marker(self) -> None:
+        if self._run_marker is not None:
+            self._run_marker.write(logging_wanted=self.logging_active or self._resume_logging)
 
     @property
     def link_alarm(self) -> str:
@@ -185,7 +221,8 @@ class AppController:
             self._resume_logging = False
             self.start_logging()
 
-    def _acknowledge_link_alarm(self) -> None:
+    def _acknowledge_alarms(self) -> None:
+        self._restart_alarm = ""
         if self._link_restored_at is not None:
             self._link_lost_at = None
             self._link_restored_at = None
@@ -232,7 +269,7 @@ class AppController:
     def start_pid(self, *, target_c: float | None = None) -> AppState:
         if not self._activation_allowed():
             return self._reject_activation()
-        self._acknowledge_link_alarm()
+        self._acknowledge_alarms()
         target = self.state.target_c if target_c is None else target_c
         for action in (
             self.client.clear_error,
@@ -272,7 +309,7 @@ class AppController:
         return self._recipe_runner.snapshot()
 
     def clear_error(self) -> AppState:
-        self._acknowledge_link_alarm()
+        self._acknowledge_alarms()
         self._call(self.client.clear_error)
         if self.state.connected:
             self._call(self.client.status)
@@ -774,6 +811,7 @@ class AppController:
         self.logging_error = ""
         LOGGER.info("CSV logging started: %s", path)
         self.logs.append(f"Logging started: {path}")
+        self._write_run_marker()
         return path
 
     def stop_logging(self) -> None:
@@ -788,6 +826,7 @@ class AppController:
         if was_active:
             LOGGER.info("CSV logging stopped")
             self.logs.append("Logging stopped")
+            self._write_run_marker()
 
     @property
     def logging_active(self) -> bool:
@@ -811,6 +850,8 @@ class AppController:
                 pass
         with self._client_lock:
             self.client.close()
+        if self._run_marker is not None:
+            self._run_marker.clear()
 
     @property
     def activation_allowed(self) -> bool:

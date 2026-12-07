@@ -24,6 +24,7 @@ from microplaite_ui.services.recipe_runner import (
     RecipeStatusSample,
 )
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
+from microplaite_ui.services.run_marker import RunMarker
 from microplaite_ui.services.status_csv_logger import StatusCsvLogger
 from microplaite_ui.ui.main_window import MainWindow
 
@@ -1994,6 +1995,46 @@ def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
     window._render()
 
     assert "ESP32 link lost" not in window.bottom_status.text()
+
+
+def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) -> None:
+    marker = RunMarker(tmp_path / "microplaite-running.json")
+    marker.write(logging_wanted=True)
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(
+        V2UiClient(session), status_logger=StatusCsvLogger(tmp_path / "csv"), run_marker=marker
+    )
+
+    controller.recover_previous_run()
+    controller.open_connection()
+
+    assert controller.logging_active is True
+    assert controller.alarms[0].startswith("Application restarted at ")
+    assert not any(call[0] in _ACTUATOR_CALLS for call in client.calls)
+    assert marker.previous_run() == {"logging": True}
+
+    controller.stop_logging()
+    assert marker.previous_run() == {"logging": False}
+    controller.clear_error()
+    assert controller.alarms == []
+    controller.shutdown()
+    assert marker.previous_run() is None
+
+
+def test_clean_previous_run_starts_without_alarm_or_logging(tmp_path) -> None:
+    marker = RunMarker(tmp_path / "microplaite-running.json")
+    controller = AppController(
+        V2UiClient(RecordingSession(RecordingV2Client())),
+        status_logger=StatusCsvLogger(tmp_path / "csv"),
+        run_marker=marker,
+    )
+
+    controller.recover_previous_run()
+
+    assert controller.alarms == []
+    assert controller.logging_active is False
+    assert marker.previous_run() == {"logging": False}
 
 
 def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:

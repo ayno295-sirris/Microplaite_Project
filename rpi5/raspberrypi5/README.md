@@ -106,12 +106,24 @@ Microplaite entry for the current user with:
 
 ```bash
 python scripts/install_autostart.py
+systemctl --user daemon-reload
 ```
 
-This installs `~/.config/autostart/microplaite-control.desktop`. At the next
-graphical login it invokes the same production launcher with `--fullscreen`.
-The launcher resolves its own absolute project path, so it does not depend on
-the session's working directory.
+This installs the systemd user unit
+`~/.config/systemd/user/microplaite-control.service` and
+`~/.config/autostart/microplaite-control.desktop`. At the next graphical login
+the desktop entry passes the Wayland display to the user manager and starts the
+unit, which runs the production launcher with `--fullscreen`. The labwc session
+never activates `graphical-session.target`, so the unit is not enabled there.
+
+systemd restarts the GUI 10 s after a crash or a kill (`Restart=on-failure`). A
+normal close, `systemctl --user stop microplaite-control` and a second instance
+refused by the lock (exit code 2) are not restarted. The GUI keeps
+`~/MicroplaiteData/logs/microplaite-running.json` while it runs and removes it on
+a clean shutdown. Finding it at startup means the last run ended unexpectedly:
+the status line shows a timestamped restart alarm until `CLEAR ERROR` or a
+heater restart, and CSV logging resumes if it was active. The heater, the pump
+and recipes are never restarted.
 
 Autostart diagnostics are appended to
 `~/MicroplaiteData/logs/autostart.log`. If the ESP32 is unavailable during
@@ -131,6 +143,10 @@ application data, rename the entry:
 mv ~/.config/autostart/microplaite-control.desktop \
   ~/.config/autostart/microplaite-control.desktop.disabled
 ```
+
+Restart or stop the running GUI with
+`systemctl --user restart microplaite-control` or
+`systemctl --user stop microplaite-control`.
 
 Run `python scripts/install_autostart.py` again to re-enable it.
 
