@@ -7,7 +7,7 @@ import threading
 import time
 from enum import Enum
 
-from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Status
+from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Esp32Error, V2Status
 from microplaite_ui.esp32.v2_transport import V2TransportError
 
 DEFAULT_HEARTBEAT_PERIOD_S = 0.5
@@ -181,6 +181,10 @@ class V2Session:
                         self._heartbeat_deadline = time.monotonic() + self.HEARTBEAT_LOSS_S
                     failures = 0
                 except V2ClientError as exc:
+                    if isinstance(exc, V2Esp32Error) and exc.error == "NO_SESSION":
+                        # Not a lost reply: the ESP32 has already dropped the session
+                        # and stopped its outputs. A retry cannot revive it.
+                        raise V2ClientError("ESP32 reports NO_SESSION to HEARTBEAT") from exc
                     # A lost or corrupted reply is retried until the loss deadline;
                     # transport errors (V2TransportError) are fatal immediately.
                     self._check_heartbeat()

@@ -28,6 +28,8 @@ class SessionTransport:
         self.reply_delay_s: dict[str, float] = {}
         self.drop_replies: dict[str, int] = {}
         self.dropped: list[str] = []
+        self.synced = False
+        self.session_dropped = False
 
     @property
     def commands(self) -> list[str]:
@@ -36,6 +38,7 @@ class SessionTransport:
     def open(self) -> None:
         self.is_open = True
         self.open_count += 1
+        self.synced = False
 
     def close(self) -> None:
         self.is_open = False
@@ -68,11 +71,16 @@ class SessionTransport:
                 raise V2TransportError("USB disconnected")
             if self.heartbeat_failure == "protocol":
                 return _response(request["id"], command, version=3)
+            if self.heartbeat_failure == "no_session":
+                return _error_response(request["id"], command, "NO_SESSION")
+        if command == "SYNC":
+            self.synced = True
         if command == "STATUS":
             if self.drop_status:
                 self.status_dropped.set()
                 return None
-            return _status_response(request["id"])
+            active = self.synced and not self.session_dropped
+            return _status_response(request["id"], active=active)
         return _response(request["id"], command)
 
 
@@ -81,15 +89,20 @@ def _response(request_id: int, command: str, version: int = 2) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode() + b"\n"
 
 
-def _status_response(request_id: int) -> bytes:
+def _error_response(request_id: int, command: str, error: str) -> bytes:
+    payload = {"v": 2, "id": request_id, "type": "ERR", "cmd": command, "error": error}
+    return json.dumps(payload, separators=(",", ":")).encode() + b"\n"
+
+
+def _status_response(request_id: int, *, active: bool = False) -> bytes:
     payload = {
         "v": 2,
         "id": request_id,
         "type": "STATUS",
         "cmd": "STATUS",
-        "system_state": "IDLE",
-        "comm_state": "WAIT_SYNC",
-        "session_active": False,
+        "system_state": "READY" if active else "IDLE",
+        "comm_state": "ACTIVE" if active else "NO_SESSION",
+        "session_active": active,
         "heartbeat_age_ms": 0,
         "thermal_test_mode": True,
         "max_target_c": 60,
@@ -522,3 +535,45 @@ def test_one_lost_heartbeat_reply_is_recovered_with_bench_timings(monkeypatch) -
 
 def test_lost_status_reply_does_not_starve_the_heartbeat(monkeypatch) -> None:
     _assert_ready_after_one_lost_reply(monkeypatch, "STATUS")
+
+
+def test_heartbeat_no_session_reply_ends_the_session_at_once() -> None:
+    transport = SessionTransport(heartbeat_failure="no_session")
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    started = time.monotonic()
+    session.open()
+    try:
+        deadline = time.monotonic() + 2.0
+        while session.state is SessionState.READY and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert session.state is SessionState.LOST
+        assert time.monotonic() - started < 1.0  # well before HEARTBEAT_LOSS_S
+        assert session.loss_reason == "ESP32 reports NO_SESSION to HEARTBEAT"
+        assert transport.commands.count("HEARTBEAT") == 1
+    finally:
+        session.stop()
+
+
+def test_status_without_active_session_marks_the_pi_session_lost() -> None:
+    transport = SessionTransport()
+    session = V2Session(V2Client(transport), heartbeat_period_s=0.01)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    try:
+        deadline = time.monotonic() + 1.0
+        while controller.logs.count("V2 STATUS") < 2 and time.monotonic() < deadline:
+            controller.poll_serial()
+            time.sleep(0.005)
+        assert session.state is SessionState.READY
+
+        transport.session_dropped = True  # ESP32 expired the session on its side
+        deadline = time.monotonic() + 1.0
+        while session.state is SessionState.READY and time.monotonic() < deadline:
+            controller.poll_serial()
+            time.sleep(0.005)
+
+        assert session.loss_reason == "ESP32 STATUS reports no active session (comm_state=NO_SESSION)"
+        controller.poll_serial()
+        assert controller.state.connected is False
+    finally:
+        controller.shutdown()

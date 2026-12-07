@@ -176,6 +176,13 @@ class V2UiClient(Esp32Client):
         if not self._is_newer(message):
             LOGGER.debug("Dropped STATUS poll reply older than the last delivered STATUS")
             return []
+        if message.fields.get("session_active") is False:
+            # The ESP32 dropped the session (e.g. HEARTBEATs starved by other traffic)
+            # while this side still counted it READY.
+            self.session.mark_lost(
+                f"ESP32 STATUS reports no active session (comm_state={message.fields.get('comm_state')})"
+            )
+            return []
         return [self._delivered(message)]
 
     def _is_newer(self, message: ParsedMessage) -> bool:
