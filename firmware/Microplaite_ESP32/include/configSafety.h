@@ -32,6 +32,10 @@ constexpr float SAFETY_MAX_TARGET_TEMP_C = maxTargetTempForMode(THERMAL_TEST_MOD
 constexpr float SAFETY_WARNING_TEMP_C = warningTempForMode(THERMAL_TEST_MODE);
 constexpr float SAFETY_ERROR_TEMP_C = errorTempForMode(THERMAL_TEST_MODE);
 constexpr uint32_t MANUAL_ON_MAX_SECONDS = 60;
+// Task watchdog on loop(): if one loop pass blocks this long (frozen sensor bus,
+// pump UART, firmware bug), the ESP32 panics and reboots, and App::begin() turns
+// the heater GPIO off first. A normal pass takes well under 1 s.
+constexpr uint32_t LOOP_WATCHDOG_TIMEOUT_S = 3;
 constexpr uint32_t HARD_MANUAL_ON_MAX_SECONDS = 120;
 
 constexpr bool isTargetTemperatureAllowedForMode(float targetC, bool thermalTestMode)

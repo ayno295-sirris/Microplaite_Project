@@ -49,6 +49,16 @@ class BootContract(unittest.TestCase):
         self.assertLess(stop, self.boot.index("_supervision.begin("))
         self.assertNotRegex(self.boot, r"\b(?:while|for)\s*\(")
 
+    def test_loop_watchdog_armed_last_and_before_heartbeat_timeout(self):
+        self.assertTrue(self.boot.rstrip().endswith("startLoopWatchdog();"))
+        arm = body(self.app, "void App::startLoopWatchdog()")
+        self.assertIn("esp_task_wdt_init(LOOP_WATCHDOG_TIMEOUT_S, true);", arm)
+        self.assertIn("enableLoopWDT();", arm)
+        self.assertIn("esp_task_wdt_status(nullptr)", arm)
+        timeout = int(re.search(r"LOOP_WATCHDOG_TIMEOUT_S = (\d+);", source("include/configSafety.h")).group(1))
+        heartbeat = int(re.search(r"HEARTBEAT_TIMEOUT_MS = (\d+);", source("src/services/SupervisionService.h")).group(1))
+        self.assertLessEqual(timeout * 1000, heartbeat)
+
     def test_neopixel_boot_clears_pixels_and_brightness(self):
         self.assertIn("bool neopixelEnabled = false;", self.state)
         self.assertIn("bool neopixelKeepOn = false;", self.state)

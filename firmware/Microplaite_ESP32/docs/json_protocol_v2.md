@@ -222,6 +222,7 @@ La boucle traite la sécurité locale avant la supervision puis les commandes. L
 - Pompe absente : aucune réponse WJ, donc aucun RJ envoyé ; le budget expire et le boot continue, avec `pump_readback_valid=false`. Un échec d'écriture ou un RJ invalide/absent laisse également ce drapeau false. Aucun acquittement applicatif STOP réussi n'est émis au boot.
 - Sans readback valide, `pump_running=false` représente uniquement la valeur initiale ou la consigne STOP : l'état du contrôleur est inconnu. Un état système IDLE ne constitue pas une confirmation d'arrêt physique. Aucune nouvelle faute pompe n'est inventée ; SYNC reste possible si les conditions locales existantes l'autorisent.
 - Le boot finit sans session ; SYNC et une commande d'activation explicite sont nécessaires. SYNC seul ne rallume aucun équipement. Le timeout heartbeat >3000 ms et sa séquence heater.stop()/pump.stop() sont inchangés.
+- Watchdog de boucle : armé en dernier dans `App::begin()`. Si un passage de `loop()` bloque plus de `LOOP_WATCHDOG_TIMEOUT_S` (3 s), le watchdog de tâches ESP-IDF déclenche un panic puis un redémarrage ; le boot ci-dessus remet alors le chauffage OFF en premier. L'ESP32 revient sans session, donc le Pi voit LOST puis `uptime_ms` repartir de zéro. Échec d'armement signalé au boot par `ERROR LOOP_WATCHDOG_NOT_ARMED`.
 - Limite matérielle : aucune action logicielle pendant une absence d'alimentation ESP32, ni garantie GPIO avant l'exécution de l'initialisation. Le STOP au boot agit au redémarrage seulement. La sécurité pendant une déconnexion USB exige que la plateforme maintienne l'alimentation ESP32 indépendamment du lien USB de communication.
 
 ## Erreurs
@@ -248,7 +249,7 @@ Les commandes texte conservent la sémantique thermique legacy, y compris OVERTE
 
 ## Hors périmètre et validation
 
-La session RPi et son timeout sont gérés localement. Aucun token de session, mécanisme de reconnexion, TCP, Wi-Fi ni watchdog applicatif supplémentaire n'est ajouté.
+La session RPi et son timeout sont gérés localement. Aucun token de session, mécanisme de reconnexion, TCP ni Wi-Fi n'est ajouté ; le seul watchdog est celui de la boucle décrit dans « Boot failsafe ».
 LOG_ON/LOG_OFF et les diagnostics bruts restent sur le même flux série. Pour un client JSON, désactiver les logs legacy et savoir ignorer les diagnostics non JSON.
 
 Les tests Unity `test/test_json_protocol/test_main.cpp` couvrent syntaxe, Unicode/UTF-8, enveloppe, doublons, types et bornes, sans initialiser de service matériel.

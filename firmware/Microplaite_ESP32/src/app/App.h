@@ -33,6 +33,7 @@ private:
     uint32_t _lastLogMs = 0;
     uint32_t _lastLoggedTemperatureReadMs = 0;
 
+    void startLoopWatchdog();
     void updateState();
     void writeLogIfDue();
     const char* modeText() const;
