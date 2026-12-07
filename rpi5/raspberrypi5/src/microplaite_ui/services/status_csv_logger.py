@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TextIO
 
 from microplaite_ui.core.state import AppState
-from microplaite_ui.services.storage import unique_path, usb_storage_path
+from microplaite_ui.services.storage import INTERNAL_CSV_STORAGE, unique_path, usb_storage_path
 
 LOGGER = logging.getLogger(__name__)
 USB_LOG_DIRECTORY = Path("Microplaite") / "logs"
@@ -58,16 +58,23 @@ class StatusCsvLogger:
 
     write_status() only queues the row; a writer thread writes and flushes it.
     A write error ends the writer, and the next write_status() raises it.
+
+    Without log_dir the CSV goes to the USB key; when the key is missing or not
+    writable, start() falls back to fallback_dir on the SD card and records why
+    in fallback_reason.
     """
 
     def __init__(
         self,
         log_dir: Path | None = None,
         *,
+        fallback_dir: Path | None = INTERNAL_CSV_STORAGE,
         now: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.log_dir = log_dir
+        self.fallback_dir = fallback_dir if log_dir is None else None
+        self.fallback_reason = ""
         self._now = now or (lambda: datetime.now().astimezone())
         self._monotonic = monotonic or time.monotonic
         self._rows: queue.Queue[dict | None] | None = None
@@ -79,15 +86,37 @@ class StatusCsvLogger:
     def active(self) -> bool:
         return self._thread is not None
 
+    @property
+    def on_usb(self) -> bool:
+        return self.active and self.log_dir is None and not self.fallback_reason
+
     def start(self) -> Path:
         if self.active:
             assert self.path is not None
             return self.path
 
+        self.fallback_reason = ""
         if self.log_dir is not None:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             return self._start_in(self.log_dir, self.log_dir)
+        try:
+            return self._start_on_usb()
+        except OSError as exc:
+            if self.fallback_dir is None:
+                raise
+            return self.start_fallback(str(exc))
 
+    def start_fallback(self, reason: str) -> Path:
+        """Start a CSV on the SD card because the USB key cannot be used."""
+        if self.fallback_dir is None:
+            raise OSError(reason)
+        LOGGER.warning("CSV logging falls back to the SD card: %s", reason)
+        self.fallback_dir.mkdir(parents=True, exist_ok=True)
+        path = self._start_in(self.fallback_dir, self.fallback_dir)
+        self.fallback_reason = reason
+        return path
+
+    def _start_on_usb(self) -> Path:
         mount = usb_storage_path()
         if mount is None:
             raise OSError(USB_MISSING_MESSAGE)

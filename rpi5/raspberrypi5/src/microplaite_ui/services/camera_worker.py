@@ -21,11 +21,21 @@ from PySide6.QtMultimedia import (
 from PySide6.QtWidgets import QApplication
 
 from microplaite_ui.services.camera_process import publish, read_message
-from microplaite_ui.services.storage import ensure_writable, unique_path
+from microplaite_ui.services.storage import (
+    ensure_writable,
+    format_bytes,
+    free_bytes,
+    min_free_bytes,
+    unique_path,
+)
 
 WIDTH, HEIGHT = 640, 480
 RECORD_INTERVAL = 0.1
 PREVIEW_INTERVAL = 0.2
+# 2 Mbit/s is ~0.9 GB per hour. Free space is checked here, in the worker process,
+# so a stalled USB key never blocks the GUI. The headroom holds two 30 min segments.
+SPACE_CHECK_INTERVAL = 10.0
+VIDEO_HEADROOM_BYTES = 1024**3
 
 
 class CameraWorker(QObject):
@@ -39,6 +49,7 @@ class CameraWorker(QObject):
         self.stopping = self.recording = self.video_error = False
         self.camera = self.picamera = self.recorder = None
         self.last_frame = self.next_status = self.next_preview = self.next_record = 0.0
+        self.next_space_check = 0.0
         self.video_started = None
         self.photo_token = None
         self.timer = QTimer(self)
@@ -97,6 +108,8 @@ class CameraWorker(QObject):
 
     def open_recorder(self):
         ensure_writable(self.video.parent)
+        if self.video_space_low():
+            return
         self.video = unique_path(self.video.parent, self.video.stem, self.video.suffix)
         self.partial = unique_path(self.video.parent, self.video.stem + ".partial", ".mp4")
         media_format = QMediaFormat(QMediaFormat.FileFormat.MPEG4)
@@ -117,6 +130,18 @@ class CameraWorker(QObject):
         self.record_session.setRecorder(self.recorder)
         self.recorder.record()
 
+    def video_space_low(self):
+        folder = self.video.parent
+        reserve = min_free_bytes(folder) + VIDEO_HEADROOM_BYTES
+        free = free_bytes(folder)
+        if free >= reserve:
+            return False
+        # The supervisor restarts the preview without recording.
+        self.status("low_space", f"Video stopped: {format_bytes(free)} free on {folder}, "
+                                 f"{format_bytes(reserve)} required")
+        QTimer.singleShot(0, self.stop)
+        return True
+
     def recording_failed(self, _, detail):
         self.video_error = True
         self.fail(detail)
@@ -128,6 +153,10 @@ class CameraWorker(QObject):
             self.stop()
             return
         now = time.monotonic()
+        if self.recorder and now >= self.next_space_check:
+            self.next_space_check = now + SPACE_CHECK_INTERVAL
+            if self.video_space_low():
+                return
         if self.last_frame and now - self.last_frame >= 2.5:
             self.fail("USB camera stopped delivering frames")
             return

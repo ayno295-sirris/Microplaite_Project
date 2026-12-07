@@ -37,6 +37,7 @@ class CameraProcess(QObject):
     frame_ready = Signal(QImage)
     status_changed = Signal(str, str)
     video_saved = Signal(str)
+    video_stopped = Signal(str)
 
     START_TIMEOUT = 6.0
     FRAME_TIMEOUT = 2.5
@@ -44,6 +45,10 @@ class CameraProcess(QObject):
     RETRY_DELAY = 2.0
     CAPTURE_TIMEOUT = 5.0
     RSS_LIMIT_KIB = 384 * 1024
+    # A recording is cut into parts: a FAT32 file stops at 4 GiB (~4.5 h at
+    # 2 Mbit/s) and an MP4 is unreadable if its worker is killed before it is
+    # finalized. 30 min is ~450 MB; the next part starts within a few seconds.
+    VIDEO_SEGMENT_S = 30 * 60
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -68,6 +73,8 @@ class CameraProcess(QObject):
         self._attempt = 0
         self._retry_at = 0.0
         self._stop_at = None
+        self._segment_end = None
+        self._rollover = False
         self._status = ("idle", "")
 
     @property
@@ -139,6 +146,8 @@ class CameraProcess(QObject):
         self._status_stamp = self._preview_stamp = None
         self._deadline = time.monotonic() + self.START_TIMEOUT
         self._stop_at = None
+        self._rollover = False
+        self._segment_end = time.monotonic() + self.VIDEO_SEGMENT_S if self._video else None
         self._set_status("opening")
         self._redirect_worker_stderr()
         self._process.start(sys.executable, self._worker_args(folder))
@@ -178,6 +187,10 @@ class CameraProcess(QObject):
             if status.get("state") == "error":
                 self._fail(status.get("detail", "Camera error"))
                 return
+            if status.get("state") == "low_space":
+                self._end_video(status.get("detail", "Video stopped: disk space low"))
+                self._request_stop()
+                return
             if status.get("state") == "ready":
                 self._deadline = now + self.FRAME_TIMEOUT
                 self._set_status("ready")
@@ -190,6 +203,11 @@ class CameraProcess(QObject):
         if self._rss_kib() >= self.RSS_LIMIT_KIB:
             self._fail("Camera memory limit exceeded")
             self._process.kill()
+            return
+        if self._segment_end is not None and now >= self._segment_end and self.state == "recording":
+            LOGGER.info("Video part %d complete, starting the next one", self._attempt)
+            self._rollover = True
+            self._request_stop()
             return
         if self.state in {"ready", "recording"}:
             preview = folder / "preview.jpg"
@@ -213,6 +231,14 @@ class CameraProcess(QObject):
             except OSError:
                 pass
         return 0
+
+    def _end_video(self, detail):
+        if self._video is None:
+            return
+        LOGGER.error("%s", detail)
+        self._video = None
+        self._rollover = True
+        self.video_stopped.emit(detail)
 
     def _fail(self, detail):
         if self._mode == "test_capture":
@@ -243,13 +269,16 @@ class CameraProcess(QObject):
         self._capture_slot = None
         video = read_message(folder / "video.json")
         status = read_message(folder / "status.json")
+        if status.get("state") == "low_space":
+            self._end_video(status.get("detail", "Video stopped: disk space low"))
         stopped = self._stop_at is not None
+        rollover, self._rollover = self._rollover, False
         self._folder.cleanup()
         self._folder = None
         if video.get("path"):
             LOGGER.info("Video saved: %s", video["path"])
             self.video_saved.emit(video["path"])
-        if not stopped or self._mode is not None:
+        if (not stopped or self._mode is not None) and not rollover:
             detail = status.get("detail") or "Camera process exited"
             if self._mode == "test_capture":
                 self._mode = None
@@ -257,7 +286,7 @@ class CameraProcess(QObject):
             elif self._mode is not None and self.state != "retry":
                 self._set_status("retry", detail)
         if self._mode is not None:
-            self._retry_at = time.monotonic() + self.RETRY_DELAY
+            self._retry_at = time.monotonic() + (0.0 if rollover else self.RETRY_DELAY)
         else:
             self._idle()
 
