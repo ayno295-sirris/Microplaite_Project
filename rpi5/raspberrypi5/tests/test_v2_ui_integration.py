@@ -1618,6 +1618,43 @@ def test_v2_status_poll_never_starts_a_second_request_while_one_is_running() -> 
         time.sleep(0.005)
 
 
+def test_status_poll_reply_older_than_a_command_status_is_dropped(tmp_path) -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session), status_logger=StatusCsvLogger(tmp_path))
+    controller.open_connection()
+    controller.start_logging()
+    client.status_value = _status(uptime_ms=2000, heater_mode="IDLE")
+    client.block_status = True
+    controller.poll_serial()
+    assert client.status_started.wait(0.2)
+
+    # START PID ends with its own STATUS, newer than the poll still in flight.
+    client.block_status = False
+    client.status_value = _status(uptime_ms=3000, heater_mode="PID")
+    controller.refresh_status()
+    client.release_status.set()
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        controller.poll_serial()
+        time.sleep(0.005)
+
+    assert controller.state.heater_mode == "PID"
+    assert controller.state.uptime_ms == 3000
+
+    client.status_value = _status(uptime_ms=4000, heater_mode="IDLE")
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and controller.state.uptime_ms != 4000:
+        controller.poll_serial()
+        time.sleep(0.005)
+    controller.stop_logging()
+
+    assert controller.state.heater_mode == "IDLE"
+    rows = controller.logging_path.read_text().splitlines()[1:]
+    uptimes = [int(row.split(",")[2]) for row in rows]
+    assert uptimes == sorted(uptimes)
+
+
 @pytest.mark.parametrize(
     ("session_state", "system_state"),
     [(SessionState.LOST, "IDLE"), (SessionState.READY, "FAULT")],

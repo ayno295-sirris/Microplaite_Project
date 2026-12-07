@@ -58,6 +58,10 @@ class V2UiClient(Esp32Client):
         self._poll_thread: threading.Thread | None = None
         self._poll_message: ParsedMessage | None = None
         self._poll_error: Exception | None = None
+        # ESP32 uptime of the newest STATUS handed to the UI in this session. A
+        # background poll reply can arrive after a newer STATUS requested by a
+        # command (START PID ends with one); the older reply must not overwrite it.
+        self._delivered_uptime_ms: int | None = None
         self._closing = False
 
     @property
@@ -76,7 +80,8 @@ class V2UiClient(Esp32Client):
         with self._poll_lock:
             self._poll_message = None
             self._poll_error = None
-        return self._run(lambda: self._status_message(self.session.open()))
+            self._delivered_uptime_ms = None
+        return self._run(lambda: self._delivered(self._status_message(self.session.open())))
 
     def reconnect_session(self) -> ParsedMessage:
         def reconnect() -> ParsedMessage:
@@ -86,7 +91,7 @@ class V2UiClient(Esp32Client):
         return self._run(reconnect)
 
     def status(self) -> ParsedMessage:
-        return self._run(lambda: self._status_message(self.client.status()))
+        return self._run(lambda: self._delivered(self._status_message(self.client.status())))
 
     def clear_error(self) -> ParsedMessage:
         return self._command(self.client.clear_error)
@@ -166,7 +171,26 @@ class V2UiClient(Esp32Client):
 
         if error is not None:
             raise Esp32ClientError(str(error)) from error
-        return [message] if message is not None and self.session.confirm_supervision() else []
+        if message is None or not self.session.confirm_supervision():
+            return []
+        if not self._is_newer(message):
+            LOGGER.debug("Dropped STATUS poll reply older than the last delivered STATUS")
+            return []
+        return [self._delivered(message)]
+
+    def _is_newer(self, message: ParsedMessage) -> bool:
+        uptime_ms = message.fields.get("uptime_ms")
+        with self._poll_lock:
+            last = self._delivered_uptime_ms
+        return uptime_ms is None or last is None or uptime_ms >= last
+
+    def _delivered(self, message: ParsedMessage) -> ParsedMessage:
+        uptime_ms = message.fields.get("uptime_ms")
+        if uptime_ms is not None:
+            with self._poll_lock:
+                if self._delivered_uptime_ms is None or uptime_ms > self._delivered_uptime_ms:
+                    self._delivered_uptime_ms = uptime_ms
+        return message
 
     def close(self) -> None:
         self._closing = True
