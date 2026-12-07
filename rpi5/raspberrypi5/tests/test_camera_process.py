@@ -170,3 +170,102 @@ def test_photo_written_in_worker_preserves_resolution(monkeypatch, tmp_path):
         camera.stop()
         wait_for(lambda: not camera.busy)
     assert app is not None
+
+
+def recording_worker(tmp_path):
+    """Synthetic camera that records; with 'fill' the disk looks full after 1 s."""
+    worker = tmp_path / "recording_camera.py"
+    worker.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from PySide6.QtCore import QTimer\n"
+        "from PySide6.QtGui import QImage\n"
+        "from PySide6.QtMultimedia import QVideoFrame\n"
+        "from PySide6.QtWidgets import QApplication\n"
+        "from microplaite_ui.services import camera_worker\n"
+        "folder, mode, video, disk = sys.argv[1:]\n"
+        "camera_worker.SPACE_CHECK_INTERVAL = 0.2\n"
+        "app = QApplication([])\n"
+        "worker = camera_worker.CameraWorker(Path(folder), mode, Path(video) if video else None, 'Arducam')\n"
+        "if video: worker.open_recorder()\n"
+        "if disk == 'fill':\n"
+        "    QTimer.singleShot(1000, lambda: setattr(camera_worker, 'VIDEO_HEADROOM_BYTES', 10**18))\n"
+        "image = QImage(800, 600, QImage.Format.Format_RGB32)\n"
+        "image.fill(0x33CC77)\n"
+        "source = QTimer()\n"
+        "source.timeout.connect(lambda: worker.receive(QVideoFrame(image)))\n"
+        "source.start(15)\n"
+        "sys.exit(app.exec())\n"
+    )
+    return worker
+
+
+def _start_recording(monkeypatch, tmp_path, disk):
+    from microplaite_ui.services.camera_process import CameraProcess
+
+    worker = recording_worker(tmp_path)
+    camera = CameraProcess()
+    real_args = camera._worker_args
+    monkeypatch.setattr(camera, "_worker_args", lambda folder: [
+        str(worker), str(folder), "live", real_args(folder)[-2], disk,
+    ])
+    events = []
+    camera.status_changed.connect(lambda state, _: events.append(state))
+    camera.video_saved.connect(lambda path: events.append(("saved", os.path.basename(path))))
+    camera.video_stopped.connect(lambda detail: events.append(("stopped", detail)))
+    assert camera.start("live", tmp_path / "clip.mp4")
+    return camera, events
+
+
+def _assert_playable(path):
+    import json
+
+    stream = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,width,height", "-of", "json", str(path),
+    ]))["streams"][0]
+    assert (stream["codec_name"], stream["width"], stream["height"]) == ("h264", 640, 480)
+
+
+def test_recording_is_cut_into_parts_without_a_camera_retry(monkeypatch, tmp_path):
+    import pytest
+    from microplaite_ui.services.camera_process import CameraProcess
+
+    if not shutil.which("ffprobe"):
+        pytest.skip("ffprobe is required to verify the MP4 parts")
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(CameraProcess, "VIDEO_SEGMENT_S", 1.5)
+    camera, events = _start_recording(monkeypatch, tmp_path, "keep")
+    try:
+        wait_for(lambda: events.count(("saved", "clip_part02.mp4")) == 1, milliseconds=15000)
+        wait_for(lambda: events[-1] == "recording", milliseconds=5000)
+    finally:
+        camera.stop()
+        wait_for(lambda: not camera.busy)
+    assert "retry" not in events and events[-1] == "idle"
+    saved = [event[1] for event in events if isinstance(event, tuple) and event[0] == "saved"]
+    assert saved[:2] == ["clip.mp4", "clip_part02.mp4"]
+    for name in saved:
+        _assert_playable(tmp_path / name)
+    assert not list(tmp_path.glob("*.partial.mp4")) and app is not None
+
+
+def test_low_disk_space_finalizes_the_video_and_keeps_the_preview(monkeypatch, tmp_path):
+    import pytest
+
+    if not shutil.which("ffprobe"):
+        pytest.skip("ffprobe is required to verify the final MP4")
+    app = QApplication.instance() or QApplication([])
+    camera, events = _start_recording(monkeypatch, tmp_path, "fill")
+    try:
+        wait_for(lambda: ("saved", "clip.mp4") in events, milliseconds=10000)
+        wait_for(lambda: events[-1] == "ready", milliseconds=5000)
+    finally:
+        camera.stop()
+        wait_for(lambda: not camera.busy)
+    stopped = [event[1] for event in events if isinstance(event, tuple) and event[0] == "stopped"]
+    assert len(stopped) == 1 and stopped[0].startswith("Video stopped: ")
+    assert "retry" not in events
+    assert events.index("recording") < events.index(("stopped", stopped[0])) < len(events) - 1
+    _assert_playable(tmp_path / "clip.mp4")
+    assert not list(tmp_path.glob("clip_part*.mp4")) and app is not None

@@ -14,11 +14,12 @@ from pathlib import Path
 
 from microplaite_ui.services.storage import (
     INTERNAL_TIMELAPSE_STORAGE,
-    MIN_FREE_BYTES,
     StorageError,
     StorageMount,
     ensure_writable,
+    format_bytes,
     free_bytes,
+    min_free_bytes,
     mounted_external_storage,
     unique_path,
 )
@@ -464,8 +465,12 @@ class TimelapseService:
             available = shutil.disk_usage(path).free
         except OSError as exc:
             raise StorageError("Timelapse storage folder unavailable", f"path={path}; {exc}") from exc
-        if available < MIN_FREE_BYTES:
-            raise StorageError("Timelapse storage has less than 50 MiB free", f"path={path}; free={available} bytes")
+        reserve = min_free_bytes(path)
+        if available < reserve:
+            raise StorageError(
+                f"Timelapse storage has less than {format_bytes(reserve)} free",
+                f"path={path}; free={available} bytes",
+            )
         return available
 
     def _create_session(

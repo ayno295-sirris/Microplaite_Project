@@ -13,6 +13,9 @@ from datetime import datetime
 from pathlib import Path
 
 MIN_FREE_BYTES = 50 * 1024 * 1024
+# The SD card also holds the OS, logs and preferences: images and videos never
+# take its last 5 GiB.
+ROOTFS_RESERVE_BYTES = 5 * 1024**3
 INTERNAL_TIMELAPSE_STORAGE = Path.home() / "Microplaite" / "timelapse"
 INTERNAL_VIDEO_STORAGE = Path.home() / "Microplaite" / "video"
 USB_MOUNT_ROOTS = (Path("/media"), Path("/mnt"), Path("/run/media"))
@@ -143,15 +146,31 @@ def free_bytes(path: Path) -> int:
         return 0
 
 
+def min_free_bytes(path: Path) -> int:
+    """Free space that recordings must leave on the disk holding path."""
+    target = path
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        on_root = target.stat().st_dev == Path("/").stat().st_dev
+    except OSError:
+        return MIN_FREE_BYTES
+    return ROOTFS_RESERVE_BYTES if on_root else MIN_FREE_BYTES
+
+
 def ensure_writable(path: Path) -> None:
     if str(path) == "/media":
         raise RuntimeError("External disk absent or not writable")
     path.mkdir(parents=True, exist_ok=True)
-    if free_bytes(path) < MIN_FREE_BYTES:
-        raise RuntimeError("disk space too low")
+    if free_bytes(path) < min_free_bytes(path):
+        raise RuntimeError(f"disk space too low (keeps {format_bytes(min_free_bytes(path))} free)")
     probe = path / ".microplaite_write_test"
     probe.write_text("ok", encoding="utf-8")
     probe.unlink(missing_ok=True)
+
+
+def format_bytes(value: int) -> str:
+    return f"{value / 1024**3:.1f} GiB" if value >= 1024**3 else f"{value // 1024**2} MiB"
 
 
 def unique_path(base: Path, stem: str, suffix: str) -> Path:

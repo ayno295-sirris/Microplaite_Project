@@ -2216,3 +2216,15 @@ def test_startup_preview_finds_the_latest_image_in_hourly_timelapse_folders(tmp_
     app.processEvents()
 
     assert window._last_picture_path == str(newer)
+
+
+def test_video_stopped_for_disk_space_is_shown_until_the_next_live_video() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+
+    window._video_stopped("Video stopped: 0.9 GiB free on /media/key, 1.0 GiB required")
+    app.processEvents()
+
+    assert window.camera_video_status.text() == "Video stopped: 0.9 GiB free on /media/key, 1.0 GiB required"
+    assert window.controller.logs[-1].startswith("Video stopped: ")
