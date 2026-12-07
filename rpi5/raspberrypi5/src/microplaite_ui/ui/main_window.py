@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -38,7 +40,6 @@ from microplaite_ui.config import (
     DEFAULT_LOG_PERIOD_MS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
-    THERMAL_TEST_MAX_TARGET_C,
 )
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import AppState, derive_system_status
@@ -61,6 +62,11 @@ from microplaite_ui.services.storage import (
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
+
+LOGGER = logging.getLogger(__name__)
+# The ESP32 session is LOST when the GUI consumes no STATUS for 2 s. A late UI tick
+# is logged so a freeze can be traced to what the operator was doing.
+GUI_STALL_WARNING_S = 1.0
 
 
 class ClickableCard(QFrame):
@@ -285,6 +291,7 @@ class MainWindow(QMainWindow):
         self._apply_preferences(preferences)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_serial)
+        self._last_tick_at: float | None = None
         self.timer.start(DEFAULT_LOG_PERIOD_MS)
 
     def _build(self) -> None:
@@ -1373,6 +1380,7 @@ class MainWindow(QMainWindow):
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - closing must always continue
+            LOGGER.exception("%s failed during close", label)
             self.controller.logs.append(f"{label} failed during close: {exc}")
 
     def _detail_header(self, title: str) -> QWidget:
@@ -1889,7 +1897,7 @@ class MainWindow(QMainWindow):
         self.controller.stop()
         self._stop_camera("Camera stopped")
         self.timelapse_service.set_live_running(False)
-        self.timelapse_service.stop()
+        self.timelapse_service.stop(wait=False)
         self._render()
 
     def _clear_error(self) -> None:
@@ -1901,10 +1909,14 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _reconnect(self) -> None:
-        self.controller.reconnect()
+        self.controller.request_reconnect()
         self._render()
 
     def _poll_serial(self) -> None:
+        now = time.monotonic()
+        if self._last_tick_at is not None and now - self._last_tick_at > GUI_STALL_WARNING_S:
+            LOGGER.warning("GUI thread was blocked for %.1f s", now - self._last_tick_at)
+        self._last_tick_at = now
         self.controller.poll_serial()
         self._render()
 
@@ -1934,7 +1946,7 @@ class MainWindow(QMainWindow):
 
     def _nudge_target(self, delta: float) -> None:
         target = self._display_target_c() + delta
-        self._manual_target_c = round(max(0.0, min(THERMAL_TEST_MAX_TARGET_C, target)), 2)
+        self._manual_target_c = round(max(0.0, min(self.controller.max_target_c, target)), 2)
         self.controller.set_target_from_ui(self._manual_target_c)
         self._save_preferences()
         self._render()
@@ -1952,10 +1964,8 @@ class MainWindow(QMainWindow):
     def _apply_preferences(self, preferences: UserPreferences) -> None:
         self._loading_preferences = True
         try:
-            if self.controller.state.connected:
-                self.controller.set_target_from_ui(preferences.target_c)
-            else:
-                self.controller.state.target_c = preferences.target_c
+            # No HEATER_SET_TARGET at startup: START PID sends the target itself.
+            self.controller.state.target_c = preferences.target_c
             self.controller.state.pump.target_rpm = preferences.pump_target_rpm
             if not getattr(self.controller.client, "requires_active_session", False):
                 self.controller.state.neopixel.enabled = preferences.neopixel_enabled
@@ -2138,7 +2148,7 @@ class MainWindow(QMainWindow):
     def _stop_timelapse(self) -> None:
         if self._camera_mode == "timelapse":
             self._stop_camera("Timelapse camera stopped", "timelapse camera stopped")
-        self.timelapse_service.stop()
+        self.timelapse_service.stop(wait=False)
         self._timelapse_notice = ""
         self._render()
 
@@ -2429,13 +2439,23 @@ class MainWindow(QMainWindow):
             }[status]
             self._set_object_name(pill, object_name)
 
+    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
+        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+        requires_session = bool(
+            getattr(self.controller.client, "requires_active_session", False)
+        )
+        if state.connected and (not requires_session or state.session_state == "READY"):
+            return state.temp_c, state.sensor_valid
+        return None, None
+
     def _render_home(self, state: AppState) -> None:
-        self.home_temp_value.setText(_temp(state.temp_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.home_temp_value.setText(_temp(temp_c))
         self.home_setpoint.setText(_temp(self._display_target_c()))
         self.home_heater.setText(_percent(state.heater_output_percent))
         self.home_heater_bar.setValue(round(state.heater_output_percent))
-        self._set_dot(self.home_thermo_dot, bool(state.sensor_valid))
-        self.home_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.home_thermo_dot, bool(sensor_valid))
+        self.home_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         pump_status = _pump_status(state)
         self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
@@ -2455,36 +2475,39 @@ class MainWindow(QMainWindow):
         self.bottom_status.setText(
             "Thermocouple {thermo}  |  Pump {pump}  |  Sensor {sensor}  |  "
             "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}{logging}".format(
-                thermo=_flag(state.sensor_valid, "OK", "Invalid"),
+                thermo=_flag(sensor_valid, "OK", "Invalid"),
                 pump=pump_status.lower(),
-                sensor=_flag(state.sensor_valid, "OK", "Invalid"),
+                sensor=_flag(sensor_valid, "OK", "Invalid"),
                 fault=_flag(not state.fault if state.fault is not None else None, "OK", "Fault"),
                 gpio=_gpio(state.gpio14),
                 error=_error_text(state.last_error),
                 logging=logging_status,
             )
+            + "".join(f"\n{alarm}" for alarm in self.controller.alarms)
         )
         self.logs_button.setToolTip(self.controller.logging_error or str(self.controller.logging_path or ""))
 
     def _render_temperature(self, state: AppState) -> None:
-        self.temperature_temp_value.setText(_temp(state.temp_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.temperature_temp_value.setText(_temp(temp_c))
         self.temperature_target_value.setText(_temp(self._display_target_c()))
         self.temperature_heater_value.setText(_percent(state.heater_output_percent))
-        self._set_dot(self.temperature_thermo_dot, bool(state.sensor_valid))
-        self.temperature_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.temperature_thermo_dot, bool(sensor_valid))
+        self.temperature_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
 
     def _render_thermal(self, state: AppState) -> None:
-        self.thermal_temp_value.setText(_temp(state.temp_c))
+        temp_c, sensor_valid = self._live_sensor(state)
+        self.thermal_temp_value.setText(_temp(temp_c))
         self.thermal_setpoint_value.setText(_temp(self._display_target_c()))
         self.thermal_heater_value.setText(_percent(state.heater_output_percent))
         self.thermal_heater_bar.setValue(round(state.heater_output_percent))
         self.thermal_mode_small.setText("PID running" if state.mode == "PID" else state.mode)
-        self.thermal_sensor.setText(_flag(state.sensor_valid, "OK", "Invalid"))
+        self.thermal_sensor.setText(_flag(sensor_valid, "OK", "Invalid"))
         self.thermal_fault.setText(_flag(not state.fault if state.fault is not None else None, "OK", "Fault"))
         self.thermal_gpio.setText(_gpio(state.gpio14))
         self.thermal_error.setText(_error_text(state.last_error))
-        self._set_dot(self.thermal_thermo_dot, bool(state.sensor_valid))
-        self.thermal_thermo_label.setText(f"Thermocouple {_flag(state.sensor_valid, 'OK', 'Invalid')}")
+        self._set_dot(self.thermal_thermo_dot, bool(sensor_valid))
+        self.thermal_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         self.pid_values.setText(
             "Kp      {kp}\n"
             "Ki      {ki}\n"

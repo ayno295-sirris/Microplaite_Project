@@ -36,7 +36,10 @@ def test_installer_creates_valid_xdg_autostart_entry(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert installed.exists()
     content = installed.read_text(encoding="utf-8")
-    assert f"Exec={LAUNCHER} --autostart --fullscreen" in content
+    assert (
+        'Exec=sh -c "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY'
+        ' && exec systemctl --user start microplaite-control.service"'
+    ) in content
     assert "Terminal=false" in content
     assert "Path=" not in content
     assert str(installed) in result.stdout
@@ -68,3 +71,31 @@ def test_reinstall_updates_the_same_autostart_entry(tmp_path: Path) -> None:
     assert [path.name for path in installed.parent.glob("*.desktop")] == [
         DESKTOP_FILE_NAME
     ]
+
+
+def test_installer_writes_a_restarting_systemd_user_unit(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+
+    result = _install(home)
+
+    unit = home / ".config" / "systemd" / "user" / "microplaite-control.service"
+    assert result.returncode == 0, result.stderr
+    content = unit.read_text(encoding="utf-8")
+    assert f'ExecStart="{LAUNCHER}" --autostart --fullscreen' in content
+    assert "Restart=on-failure" in content
+    assert "RestartSec=10" in content
+    assert "RestartPreventExitStatus=2" in content
+    assert "[Install]" not in content
+    assert str(unit) in result.stdout
+
+    verifier = shutil.which("systemd-analyze")
+    if verifier is None:
+        pytest.skip("systemd-analyze is not installed")
+    verification = subprocess.run(
+        [verifier, "--user", "verify", str(unit)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert verification.returncode == 0, verification.stderr

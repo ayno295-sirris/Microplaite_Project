@@ -6,6 +6,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,17 +40,45 @@ class _FakeWindow:
 def launch_fakes(monkeypatch: pytest.MonkeyPatch) -> tuple[list[_FakeWindow], object]:
     application = _FakeApplication(exit_code=17)
     windows: list[_FakeWindow] = []
-    controller = object()
+    controller = SimpleNamespace(recover_previous_run=lambda: None)
 
     monkeypatch.setattr(app_main, "QApplication", lambda _argv: application)
     monkeypatch.setattr(app_main, "_acquire_instance_lock", lambda: object())
-    monkeypatch.setattr(app_main, "AppController", lambda _client: controller)
+    monkeypatch.setattr(app_main, "configure_logging", lambda: None)
+    monkeypatch.setattr(app_main, "_close_on_sigterm", lambda _window: None)
+    monkeypatch.setattr(app_main, "AppController", lambda _client, **_kwargs: controller)
     monkeypatch.setattr(
         app_main,
         "MainWindow",
         lambda selected_controller: windows.append(_FakeWindow(selected_controller)) or windows[-1],
     )
     return windows, controller
+
+
+def test_configure_logging_writes_persistent_file(tmp_path: Path) -> None:
+    import logging
+    import sys
+    import threading
+
+    root = logging.getLogger()
+    saved = (list(root.handlers), root.level, sys.excepthook, threading.excepthook)
+    try:
+        path = app_main.configure_logging(tmp_path)
+        app_main.configure_logging(tmp_path)  # Reconfiguring must not duplicate handlers.
+        logging.getLogger("microplaite_ui.test").warning("bench event")
+        for handler in root.handlers:
+            handler.flush()
+
+        assert path == tmp_path / "microplaite.log"
+        assert path.read_text(encoding="utf-8").count("bench event") == 1
+        assert sys.excepthook is app_main._log_uncaught_exception
+    finally:
+        for handler in [h for h in root.handlers if getattr(h, "microplaite", False)]:
+            root.removeHandler(handler)
+            handler.close()
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])
+        sys.excepthook, threading.excepthook = saved[2], saved[3]
 
 
 def test_windowed_launch_shows_normal_window(

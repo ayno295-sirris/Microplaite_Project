@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -353,3 +354,54 @@ def test_timelapse_stops_while_waiting_if_original_usb_storage_is_lost(
         assert "photo 1" in caplog.text
     finally:
         service.stop()
+
+
+def test_gui_stop_returns_while_a_capture_is_still_running(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(timelapse_module, "INTERNAL_STORAGE", tmp_path)
+    fake = FakeHardware()
+    capture_started = threading.Event()
+    release_capture = threading.Event()
+
+    def slow_capture(destination: Path) -> Path:
+        capture_started.set()
+        release_capture.wait(5)
+        return fake.capture(destination)
+
+    service = TimelapseService(slow_capture, fake.on, fake.off, fake.brightness)
+    assert service.start(TimelapseSettings(interval_s=1, infinite=True, light_duration_s=0))
+    assert capture_started.wait(5)
+
+    started = time.monotonic()
+    service.stop(wait=False)
+
+    assert time.monotonic() - started < 0.2
+    assert service.snapshot().status == "stopping"
+    release_capture.set()
+    deadline = time.monotonic() + 5
+    while service.snapshot().running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert service.snapshot().running is False
+    assert fake.events[-1] == "off"
+
+
+def test_storage_info_is_read_in_background_and_cached(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(timelapse_module, "INTERNAL_STORAGE", tmp_path)
+    service = service_for(FakeHardware(), [])
+    calls: list[str] = []
+    gui_thread = threading.current_thread()
+
+    def resolve(mode: str) -> Path:
+        assert threading.current_thread() is not gui_thread
+        calls.append(mode)
+        return tmp_path
+
+    service.resolve_storage_path = resolve
+    settings = TimelapseSettings(storage_mode="internal")
+
+    service.snapshot(settings)
+    deadline = time.monotonic() + 5
+    while service.snapshot(settings).storage_path != str(tmp_path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert service.snapshot(settings).disk_free_bytes > 0
+    assert calls == ["internal"]

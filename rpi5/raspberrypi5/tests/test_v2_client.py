@@ -30,7 +30,7 @@ class MemoryTransport:
     def close(self) -> None:
         self.is_open = False
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float) -> None:
         self.writes.append(data)
 
     def read_line(self, timeout_s: float) -> bytes | None:
@@ -197,6 +197,34 @@ def test_ignores_legacy_non_json_lines_until_correlated_json_arrives() -> None:
     assert len(transport.read_timeouts) == 5
 
 
+def test_skips_non_utf8_noise_before_matching_response() -> None:
+    transport = MemoryTransport(
+        [b"\xff\xfe boot noise\n", b'{"v":2,"id":10,"type":"OK","cmd":"PING"}\n']
+    )
+    client = V2Client(transport, initial_request_id=10)
+    client.open()
+
+    assert client.ping().request_id == 10
+
+
+def test_heartbeat_timeout_bounds_uart_lock_wait() -> None:
+    transport = MemoryTransport([b'{"v":2,"id":10,"type":"OK","cmd":"HEARTBEAT"}\n'])
+    client = V2Client(transport, initial_request_id=10)
+    client.open()
+
+    with client._request_lock:
+        with pytest.raises(V2TimeoutError, match="UART busy"):
+            client.heartbeat(timeout_s=0.05)
+    assert transport.writes == []
+
+    assert client.heartbeat(timeout_s=0.2).request_id == 10
+    assert transport.read_timeouts[0] <= 0.2
+
+
+def test_default_timeout_is_1_5_s() -> None:
+    assert V2Client(MemoryTransport()).timeout_s == 1.5
+
+
 def test_rejects_malformed_json_object() -> None:
     transport = MemoryTransport([b'{"v":2,"id":10,}\n'])
     client = V2Client(transport, initial_request_id=10)
@@ -310,6 +338,30 @@ def test_status_parses_known_fields_and_ignores_unknown_fields() -> None:
     assert status.neopixel_keep_on is False
     assert status.neopixel_auto_off_supported is True
     assert not hasattr(status, "future_field")
+    assert status.thermal_test_mode is None
+    assert status.max_target_c is None
+
+
+def test_status_parses_the_esp32_thermal_profile() -> None:
+    payload = {
+        "v": 2,
+        "id": 11,
+        "type": "STATUS",
+        "thermal_test_mode": True,
+        "max_target_c": 60,
+        "warning_temp_c": 60.0,
+        "emergency_cutoff_c": 62,
+    }
+    transport = MemoryTransport([(json.dumps(payload, separators=(",", ":")) + "\n").encode()])
+    client = V2Client(transport, initial_request_id=11)
+    client.open()
+
+    status = client.status()
+
+    assert status.thermal_test_mode is True
+    assert status.max_target_c == 60.0
+    assert status.warning_temp_c == 60.0
+    assert status.emergency_cutoff_c == 62.0
 
 
 def test_neopixel_keep_on_requires_strict_boolean() -> None:
@@ -499,10 +551,10 @@ class BlockingTransport(MemoryTransport):
         self.release_first_read = threading.Event()
         self.second_write_attempted = threading.Event()
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float) -> None:
         if self.first_read_started.is_set() and not self.release_first_read.is_set():
             self.second_write_attempted.set()
-        super().write(data)
+        super().write(data, timeout_s=timeout_s)
 
     def read_line(self, timeout_s: float) -> bytes | None:
         if not self.first_read_started.is_set():

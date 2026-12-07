@@ -1108,7 +1108,7 @@ def test_global_stop_sends_hardware_stop_before_camera_cleanup(
     order: list[str] = []
 
     controller.cancel_recipe = lambda reason="Stopped by operator": order.append("cancel")
-    window.timelapse_service.stop = lambda: order.append("timelapse")
+    window.timelapse_service.stop = lambda **_: order.append("timelapse")
     window._stop_camera = lambda *_: order.append("camera")
     controller.stop = lambda: order.append("hardware_stop")
 
@@ -2144,3 +2144,53 @@ def test_camera_page_contains_live_controls_and_full_preview() -> None:
     assert window.camera_preview.height() >= 580
     assert round(window.camera_preview.width() / window.camera_preview.height(), 2) == round(4 / 3, 2)
     assert not hasattr(window, "camera_status")
+
+
+def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client(), status_logger=StatusCsvLogger(tmp_path))
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.temp_c = 41.1
+    controller.state.sensor_valid = True
+    window._render()
+    app.processEvents()
+
+    assert window.home_temp_value.text() == "41.10 °C"
+    assert window.thermal_temp_value.text() == "41.10 °C"
+
+    controller.state.connected = False
+    window._render()
+
+    for label in (
+        window.home_temp_value,
+        window.temperature_temp_value,
+        window.thermal_temp_value,
+    ):
+        assert label.text() == "--.- °C"
+    assert window.home_thermo_label.text() == "Thermocouple Unknown"
+    assert window.home_thermo_dot.objectName() == "statusDotError"
+    window.close()
+
+
+def test_sigterm_closes_the_window() -> None:
+    import signal
+
+    from microplaite_ui import main as main_module
+
+    class Window:
+        closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    window = Window()
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        main_module._close_on_sigterm(window)
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert window.closed == 1

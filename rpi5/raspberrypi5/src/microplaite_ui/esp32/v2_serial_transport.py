@@ -47,10 +47,14 @@ class SerialV2Transport:
                 port=self.port,
                 baudrate=self.baudrate,
                 timeout=self.open_timeout_s,
+                write_timeout=self.open_timeout_s,
             )
         except Exception as exc:
             self._serial = None
             raise V2TransportError(f"Unable to open serial port {self.port}: {exc}") from exc
+        # Terminate any partial line left in the ESP32 receive buffer; the firmware
+        # ignores empty lines, so the first real request is never concatenated.
+        self.write(b"\n")
 
     def close(self) -> None:
         serial_port = self._serial
@@ -62,11 +66,16 @@ class SerialV2Transport:
         except Exception as exc:
             raise V2TransportError(f"Unable to close serial port {self.port}: {exc}") from exc
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, timeout_s: float | None = None) -> None:
         serial_port = self._require_open()
         try:
-            serial_port.write(data)
-            serial_port.flush()
+            budget = self.open_timeout_s if timeout_s is None else timeout_s
+            if serial_port.write_timeout != budget:
+                serial_port.write_timeout = budget
+            if serial_port.write(data) != len(data):
+                raise OSError("Incomplete serial write")
+            # The next read waits for the ESP32 reply. Draining the UART here
+            # with pyserial.flush() would bypass the write timeout.
         except Exception as exc:
             self._close_after_error()
             raise V2TransportError(f"Serial write failed on {self.port}: {exc}") from exc

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from microplaite_ui.config import THERMAL_TEST_MAX_TARGET_C
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import normalize_pump_target_rpm
 from microplaite_ui.esp32.client import Esp32ClientError
@@ -23,6 +24,8 @@ from microplaite_ui.services.recipe_runner import (
     RecipeStatusSample,
 )
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
+from microplaite_ui.services.run_marker import RunMarker
+from microplaite_ui.services.status_csv_logger import StatusCsvLogger
 from microplaite_ui.ui.main_window import MainWindow
 
 
@@ -1289,6 +1292,30 @@ def test_shutdown_stops_recipe_worker_before_closing_client_without_stop() -> No
     assert ("stop",) not in client.calls
 
 
+def test_setpoint_is_bounded_by_the_esp32_reported_thermal_profile() -> None:
+    client = RecordingV2Client()
+    client.status_value = _status(max_target_c=37.5, emergency_cutoff_c=38.0)
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+
+    controller.set_target_from_ui(51.1)
+
+    assert controller.state.max_target_c == 37.5
+    assert controller.state.safety_limit == 38.0
+    assert controller.max_target_c == 37.5
+    assert controller.state.target_c == 37.5
+
+
+def test_setpoint_falls_back_to_config_limit_without_esp32_profile() -> None:
+    controller, _client, _session = _ready_controller()
+
+    controller.set_target_from_ui(99.0)
+
+    assert controller.state.max_target_c is None
+    assert controller.state.target_c == THERMAL_TEST_MAX_TARGET_C
+
+
 def test_v2_status_maps_all_ui_state_fields() -> None:
     client = RecordingV2Client()
     client.status_value = _status(
@@ -1373,6 +1400,20 @@ def test_manual_pid_starts_at_the_selected_setpoint_after_status_poll(saved_targ
 
     assert client.calls[:2] == [("clear_error",), ("heater_set_target", expected)]
     assert ("heater_enable", "PID") in client.calls
+    window.close()
+
+
+def test_startup_with_saved_target_sends_no_heater_command() -> None:
+    QApplication.instance() or QApplication([])
+    PreferencesStore().save(UserPreferences(target_c=41.1))
+    controller, client, _ = _ready_controller()
+    client.calls.clear()
+
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    assert controller.state.target_c == 41.1
+    assert not any(call[0].startswith("heater") for call in client.calls)
     window.close()
 
 
@@ -1576,6 +1617,43 @@ def test_v2_status_poll_never_starts_a_second_request_while_one_is_running() -> 
     while time.monotonic() < deadline and controller.state.temp_c != 24.5:
         controller.poll_serial()
         time.sleep(0.005)
+
+
+def test_status_poll_reply_older_than_a_command_status_is_dropped(tmp_path) -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session), status_logger=StatusCsvLogger(tmp_path))
+    controller.open_connection()
+    controller.start_logging()
+    client.status_value = _status(uptime_ms=2000, heater_mode="IDLE")
+    client.block_status = True
+    controller.poll_serial()
+    assert client.status_started.wait(0.2)
+
+    # START PID ends with its own STATUS, newer than the poll still in flight.
+    client.block_status = False
+    client.status_value = _status(uptime_ms=3000, heater_mode="PID")
+    controller.refresh_status()
+    client.release_status.set()
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        controller.poll_serial()
+        time.sleep(0.005)
+
+    assert controller.state.heater_mode == "PID"
+    assert controller.state.uptime_ms == 3000
+
+    client.status_value = _status(uptime_ms=4000, heater_mode="IDLE")
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and controller.state.uptime_ms != 4000:
+        controller.poll_serial()
+        time.sleep(0.005)
+    controller.stop_logging()
+
+    assert controller.state.heater_mode == "IDLE"
+    rows = controller.logging_path.read_text().splitlines()[1:]
+    uptimes = [int(row.split(",")[2]) for row in rows]
+    assert uptimes == sorted(uptimes)
 
 
 @pytest.mark.parametrize(
@@ -1795,7 +1873,7 @@ def test_newer_unconfirmed_status_is_not_hidden_after_pump_confirmation() -> Non
     assert controller.state.pump_readback_valid is False
 
 
-def test_lost_does_not_reconnect_until_operator_requests_it() -> None:
+def test_lost_waits_before_the_first_automatic_reconnect() -> None:
     controller, _, session = _ready_controller()
     session.state = SessionState.LOST
 
@@ -1805,6 +1883,173 @@ def test_lost_does_not_reconnect_until_operator_requests_it() -> None:
 
     assert session.open_calls == 1
     assert controller.state.session_state == "LOST"
+
+
+class FlakySession(RecordingSession):
+    fail_opens = 0
+
+    def open(self) -> V2Status:
+        if self.fail_opens:
+            self.fail_opens -= 1
+            self.state = SessionState.LOST
+            raise RuntimeError("USB unavailable")
+        return super().open()
+
+
+def _poll_until(controller: AppController, condition, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        controller.poll_serial()
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+_ACTUATOR_CALLS = {"heater_enable", "pump_start", "pump_set_rpm", "pump_prime", "neopixel_set"}
+
+
+def test_lost_session_reconnects_automatically_without_resuming_outputs(tmp_path) -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session), status_logger=StatusCsvLogger(tmp_path))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    controller.open_connection()
+    first_csv = controller.start_logging()
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+
+    assert controller.state.connected is False
+    assert controller.logging_active is False
+    assert controller.link_alarm.startswith("ESP32 link lost at ")
+
+    client.status_value = _status(
+        heater_mode="IDLE",
+        heater_output_percent=0.0,
+        heater_gpio_on=False,
+        pump_running=False,
+        system_state="READY",
+        comm_state="ACTIVE",
+    )
+    client.calls.clear()
+
+    assert _poll_until(controller, lambda: controller.state.connected)
+    assert session.stop_calls == 1
+    assert session.open_calls == 2
+    assert controller.state.session_state == "READY"
+    assert controller.state.heater_mode == "IDLE"
+    assert controller.state.pump_running is False
+    assert not any(call[0] in _ACTUATOR_CALLS for call in client.calls)
+    assert controller.logging_active is True
+    assert controller.logging_path != first_csv
+    assert "restored at" in controller.link_alarm
+
+    controller.clear_error()
+
+    assert controller.link_alarm == ""
+
+
+def test_failed_automatic_reconnects_back_off_and_keep_the_first_loss_time(caplog) -> None:
+    client = RecordingV2Client()
+    session = FlakySession(client)
+    controller = AppController(V2UiClient(session))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0, 0.05)
+    controller.open_connection()
+    session.fail_opens = 2
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    lost_at = controller.link_alarm.split(",")[0]
+
+    with caplog.at_level("WARNING"):
+        assert _poll_until(controller, lambda: controller.state.connected)
+
+    failures = [r.getMessage() for r in caplog.records if "reconnect attempt" in r.getMessage()]
+    assert failures == [
+        "Automatic ESP32 reconnect attempt 1 failed: USB unavailable",
+        "Automatic ESP32 reconnect attempt 2 failed: USB unavailable",
+    ]
+    assert session.open_calls == 2
+    assert controller.state.session_state == "READY"
+    assert controller.link_alarm.startswith(lost_at + ", restored at ")
+
+
+def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
+    controller, client, session = _ready_controller()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    session.state = SessionState.LOST
+    client.status_value = _status(system_state="READY", comm_state="ACTIVE")
+    assert _poll_until(controller, lambda: controller.state.connected)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    window._render()
+    app.processEvents()
+
+    assert "ESP32 link lost at" in window.bottom_status.text()
+    assert "restored at" in window.bottom_status.text()
+
+    controller.start_pid()
+    window._render()
+
+    assert "ESP32 link lost" not in window.bottom_status.text()
+
+
+def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) -> None:
+    marker = RunMarker(tmp_path / "microplaite-running.json", boot_id="boot-a")
+    marker.write(logging_wanted=True)
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(
+        V2UiClient(session), status_logger=StatusCsvLogger(tmp_path / "csv"), run_marker=marker
+    )
+
+    controller.recover_previous_run()
+    controller.open_connection()
+
+    assert controller.logging_active is True
+    assert controller.alarms[0].startswith("Application restarted after an unexpected stop, ")
+    assert not any(call[0] in _ACTUATOR_CALLS for call in client.calls)
+    assert marker.previous_run() == {"logging": True, "boot_id": "boot-a"}
+
+    controller.stop_logging()
+    assert marker.previous_run() == {"logging": False, "boot_id": "boot-a"}
+    controller.clear_error()
+    assert controller.alarms == []
+    controller.shutdown()
+    assert marker.previous_run() is None
+
+
+def test_restart_after_pi_reboot_names_the_reboot(tmp_path) -> None:
+    path = tmp_path / "microplaite-running.json"
+    RunMarker(path, boot_id="boot-a").write(logging_wanted=False)
+    controller = AppController(
+        V2UiClient(RecordingSession(RecordingV2Client())),
+        status_logger=StatusCsvLogger(tmp_path / "csv"),
+        run_marker=RunMarker(path, boot_id="boot-b"),
+    )
+
+    controller.recover_previous_run()
+
+    assert controller.alarms[0].startswith("Raspberry Pi restarted (reboot or power loss), ")
+    assert controller.logging_active is False
+
+
+def test_clean_previous_run_starts_without_alarm_or_logging(tmp_path) -> None:
+    marker = RunMarker(tmp_path / "microplaite-running.json", boot_id="boot-a")
+    controller = AppController(
+        V2UiClient(RecordingSession(RecordingV2Client())),
+        status_logger=StatusCsvLogger(tmp_path / "csv"),
+        run_marker=marker,
+    )
+
+    controller.recover_previous_run()
+
+    assert controller.alarms == []
+    assert controller.logging_active is False
+    assert marker.previous_run() == {"logging": False, "boot_id": "boot-a"}
 
 
 def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
@@ -1835,6 +2080,8 @@ def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
     window.reconnect_button.click()
     app.processEvents()
 
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+    window._render()
     assert session.stop_calls == 1
     assert session.open_calls == 2
     assert controller.state.connected is True
@@ -1860,3 +2107,51 @@ def test_stop_is_operational_again_after_manual_reconnect() -> None:
     controller.stop()
 
     assert client.calls == [("stop",)]
+
+
+class BlockingSession(RecordingSession):
+    def __init__(self, client: RecordingV2Client) -> None:
+        super().__init__(client)
+        self.release = threading.Event()
+        self.opening = threading.Event()
+
+    def open(self) -> V2Status:
+        if self.open_calls:
+            self.opening.set()
+            assert self.release.wait(5)
+        return super().open()
+
+
+def test_operator_reconnect_runs_in_background_and_refuses_commands_meanwhile() -> None:
+    client = RecordingV2Client()
+    session = BlockingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.open_connection()
+    session.state = SessionState.LOST
+    controller.poll_serial()
+
+    started = time.monotonic()
+    controller.request_reconnect()
+    assert session.opening.wait(2)
+    client.calls.clear()
+    controller.stop()
+
+    assert time.monotonic() - started < 0.5
+    assert controller.state.last_message == "ESP32 reconnect in progress"
+    assert client.calls == []
+    session.release.set()
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+
+
+def test_late_gui_tick_is_logged(caplog) -> None:
+    controller, _client, _session = _ready_controller()
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+    window._last_tick_at = time.monotonic() - 1.5
+
+    with caplog.at_level("WARNING"):
+        window._poll_serial()
+    app.processEvents()
+
+    assert "GUI thread was blocked for 1.5 s" in caplog.text

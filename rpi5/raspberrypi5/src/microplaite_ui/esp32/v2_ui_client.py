@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 
 from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
 from microplaite_ui.esp32.parser import ParsedMessage
-from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status
+from microplaite_ui.esp32.v2_client import V2ClientError, V2Esp32Error, V2Response, V2Status
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
+
+LOGGER = logging.getLogger(__name__)
 
 _STATUS_FIELDS = (
     "uptime_ms",
@@ -36,6 +39,7 @@ _STATUS_FIELDS = (
     "comm_state",
     "session_active",
     "heartbeat_age_ms",
+    "max_target_c",
 )
 
 
@@ -54,6 +58,10 @@ class V2UiClient(Esp32Client):
         self._poll_thread: threading.Thread | None = None
         self._poll_message: ParsedMessage | None = None
         self._poll_error: Exception | None = None
+        # ESP32 uptime of the newest STATUS handed to the UI in this session. A
+        # background poll reply can arrive after a newer STATUS requested by a
+        # command (START PID ends with one); the older reply must not overwrite it.
+        self._delivered_uptime_ms: int | None = None
         self._closing = False
 
     @property
@@ -72,7 +80,8 @@ class V2UiClient(Esp32Client):
         with self._poll_lock:
             self._poll_message = None
             self._poll_error = None
-        return self._run(lambda: self._status_message(self.session.open()))
+            self._delivered_uptime_ms = None
+        return self._run(lambda: self._delivered(self._status_message(self.session.open())))
 
     def reconnect_session(self) -> ParsedMessage:
         def reconnect() -> ParsedMessage:
@@ -82,7 +91,7 @@ class V2UiClient(Esp32Client):
         return self._run(reconnect)
 
     def status(self) -> ParsedMessage:
-        return self._run(lambda: self._status_message(self.client.status()))
+        return self._run(lambda: self._delivered(self._status_message(self.client.status())))
 
     def clear_error(self) -> ParsedMessage:
         return self._command(self.client.clear_error)
@@ -162,7 +171,26 @@ class V2UiClient(Esp32Client):
 
         if error is not None:
             raise Esp32ClientError(str(error)) from error
-        return [message] if message is not None and self.session.confirm_supervision() else []
+        if message is None or not self.session.confirm_supervision():
+            return []
+        if not self._is_newer(message):
+            LOGGER.debug("Dropped STATUS poll reply older than the last delivered STATUS")
+            return []
+        return [self._delivered(message)]
+
+    def _is_newer(self, message: ParsedMessage) -> bool:
+        uptime_ms = message.fields.get("uptime_ms")
+        with self._poll_lock:
+            last = self._delivered_uptime_ms
+        return uptime_ms is None or last is None or uptime_ms >= last
+
+    def _delivered(self, message: ParsedMessage) -> ParsedMessage:
+        uptime_ms = message.fields.get("uptime_ms")
+        if uptime_ms is not None:
+            with self._poll_lock:
+                if self._delivered_uptime_ms is None or uptime_ms > self._delivered_uptime_ms:
+                    self._delivered_uptime_ms = uptime_ms
+        return message
 
     def close(self) -> None:
         self._closing = True
@@ -175,6 +203,13 @@ class V2UiClient(Esp32Client):
     def _poll_status(self) -> None:
         try:
             message = self._status_message(self.client.status())
+        except V2ClientError as exc:
+            # One lost STATUS reply is tolerated: session supervision still declares
+            # LOST when no STATUS is consumed within SUPERVISION_TIMEOUT_S.
+            LOGGER.warning("STATUS poll failed, retrying: %s", exc)
+            with self._poll_lock:
+                self._poll_thread = None
+            return
         except Exception as exc:  # noqa: BLE001 - preserve any worker failure for the UI thread
             with self._poll_lock:
                 self._poll_error = exc
@@ -235,6 +270,8 @@ class V2UiClient(Esp32Client):
         }
         fields["pump_bidirectional_supported"] = status.pump_bidirectional_supported
         fields["pump_direction"] = status.pump_direction
+        if status.emergency_cutoff_c is not None:
+            fields["safety_limit"] = status.emergency_cutoff_c
         fields["session_state"] = self.session_state
         return ParsedMessage(ok=True, is_status=True, fields=fields, raw="V2 STATUS")
 

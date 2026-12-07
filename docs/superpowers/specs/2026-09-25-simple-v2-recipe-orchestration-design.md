@@ -190,6 +190,8 @@ When the V2 session becomes LOST, the controller immediately records a terminal 
 
 The LOST path must not send STOP, retry, reopen the port, resynchronize, or run another recipe command. Hardware safe stop remains the responsibility of the ESP32 heartbeat timeout.
 
+Outside the recipe, the controller later reopens the V2 session on its own with backoff (audit 002, level 2). That reconnect only runs PING, STATUS and SYNC; like a manual reconnect, it never restarts a recipe or an actuator.
+
 ### FAULT
 
 When a new STATUS reports ESP32 FAULT or a latched safety error, the controller immediately cancels the recipe with terminal `ERROR`. If the V2 transport remains available, it requests a global STOP after cancellation. No later step runs.

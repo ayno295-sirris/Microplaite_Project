@@ -106,18 +106,36 @@ Microplaite entry for the current user with:
 
 ```bash
 python scripts/install_autostart.py
+systemctl --user daemon-reload
 ```
 
-This installs `~/.config/autostart/microplaite-control.desktop`. At the next
-graphical login it invokes the same production launcher with `--fullscreen`.
-The launcher resolves its own absolute project path, so it does not depend on
-the session's working directory.
+This installs the systemd user unit
+`~/.config/systemd/user/microplaite-control.service` and
+`~/.config/autostart/microplaite-control.desktop`. At the next graphical login
+the desktop entry passes the Wayland display to the user manager and starts the
+unit, which runs the production launcher with `--fullscreen`. The labwc session
+never activates `graphical-session.target`, so the unit is not enabled there.
+
+systemd restarts the GUI 10 s after a crash or a kill (`Restart=on-failure`). A
+normal close, `systemctl --user stop microplaite-control` and a second instance
+refused by the lock (exit code 2) are not restarted. The GUI keeps
+`~/MicroplaiteData/logs/microplaite-running.json` while it runs and removes it on
+a clean shutdown. Finding it at startup means the last run did not close
+cleanly. A Pi reboot always leaves it, because the display closes before systemd
+stops the GUI; the boot id stored in the file tells a Pi reboot or power loss
+(`Raspberry Pi restarted`) from a GUI crash (`Application restarted after an
+unexpected stop`). The status line shows that timestamped alarm until
+`CLEAR ERROR` or a heater restart, and CSV logging resumes if it was active. The heater, the pump
+and recipes are never restarted.
 
 Autostart diagnostics are appended to
 `~/MicroplaiteData/logs/autostart.log`. If the ESP32 is unavailable during
-startup, the application remains open in `DISCONNECTED`; connect the ESP32 and
-use the UI's `RECONNECT` button. It does not retry or resume hardware actions
-automatically.
+startup or the link is LOST, the application remains open and reopens the V2
+session on its own after 5 s, 10 s, 30 s, then every 60 s (PING, STATUS, SYNC
+only). The `RECONNECT` button does the same at once. Neither restarts the
+heater, the pump, the NeoPixel or a recipe. An active CSV log restarts in a new
+file, and a timestamped link-loss alarm stays on the status line until the
+operator presses `CLEAR ERROR` or restarts the heater.
 
 The application uses a per-user lock. A second manual or automatic launch is
 refused without disturbing the running instance. Closing the UI does not
@@ -128,6 +146,10 @@ application data, rename the entry:
 mv ~/.config/autostart/microplaite-control.desktop \
   ~/.config/autostart/microplaite-control.desktop.disabled
 ```
+
+Restart or stop the running GUI with
+`systemctl --user restart microplaite-control` or
+`systemctl --user stop microplaite-control`.
 
 Run `python scripts/install_autostart.py` again to re-enable it.
 

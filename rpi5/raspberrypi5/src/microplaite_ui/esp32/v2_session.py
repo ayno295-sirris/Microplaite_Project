@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from enum import Enum
@@ -10,6 +11,7 @@ from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Status
 from microplaite_ui.esp32.v2_transport import V2TransportError
 
 DEFAULT_HEARTBEAT_PERIOD_S = 0.5
+LOGGER = logging.getLogger(__name__)
 
 
 class SessionState(Enum):
@@ -20,6 +22,12 @@ class SessionState(Enum):
 
 class V2Session:
     SUPERVISION_TIMEOUT_S = 2.0
+    # LOST at the latest 2.5 s after the last acknowledged HEARTBEAT, before the
+    # ESP32 itself stops all outputs (3 s without HEARTBEAT).
+    HEARTBEAT_LOSS_S = 2.5
+    # The ESP32 acknowledges HEARTBEAT in 90-170 ms (bench trace 2026-12-03). A
+    # short reply timeout plus an immediate retry recovers one lost reply in time.
+    HEARTBEAT_REPLY_TIMEOUT_S = 0.75
 
     def __init__(
         self,
@@ -34,6 +42,7 @@ class V2Session:
         self._state = SessionState.DISCONNECTED
         self.loss_reason = ""
         self._supervision_deadline = 0.0
+        self._heartbeat_deadline = 0.0
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
@@ -60,10 +69,25 @@ class V2Session:
                 self._mark_lost_locked(reason)
 
     def _expire_supervision_locked(self, now: float) -> None:
-        if self._state is SessionState.READY and now >= self._supervision_deadline:
-            self._mark_lost_locked("ESP32 supervision timed out")
+        if self._state is not SessionState.READY:
+            return
+        deadline, reason = min(
+            (self._supervision_deadline, "ESP32 supervision timed out"),
+            (
+                self._heartbeat_deadline,
+                f"No HEARTBEAT acknowledged for {self.HEARTBEAT_LOSS_S:g} s",
+            ),
+        )
+        if now >= deadline:
+            self._mark_lost_locked(reason)
+
+    def _time_to_loss(self) -> float:
+        with self._state_lock:
+            deadline = min(self._supervision_deadline, self._heartbeat_deadline)
+        return max(0.0, deadline - time.monotonic())
 
     def _mark_lost_locked(self, reason: str) -> None:
+        LOGGER.warning("V2 session LOST: %s", reason)
         self.loss_reason = reason
         self._state = SessionState.LOST
         self._stop_event.set()
@@ -86,7 +110,8 @@ class V2Session:
             self.client.ping()
             status = self.client.status()
             self.client.sync()
-        except (V2ClientError, V2TransportError):
+        except (V2ClientError, V2TransportError) as exc:
+            LOGGER.warning("V2 session open failed: %s", exc)
             self._set_state(SessionState.LOST)
             raise
 
@@ -98,7 +123,9 @@ class V2Session:
             daemon=True,
         )
         with self._state_lock:
-            self._supervision_deadline = time.monotonic() + self.SUPERVISION_TIMEOUT_S
+            now = time.monotonic()
+            self._supervision_deadline = now + self.SUPERVISION_TIMEOUT_S
+            self._heartbeat_deadline = now + self.HEARTBEAT_LOSS_S
             self.loss_reason = ""
             self._state = SessionState.READY
             self._heartbeat_thread = thread
@@ -110,9 +137,21 @@ class V2Session:
                 self._state = SessionState.LOST
                 self._heartbeat_thread = None
             raise
+        LOGGER.info(
+            "V2 session READY: esp32 uptime_ms=%s system_state=%s safety=%s "
+            "thermal_test_mode=%s max_target_c=%s warning_temp_c=%s emergency_cutoff_c=%s",
+            status.uptime_ms,
+            status.system_state,
+            status.safety,
+            status.thermal_test_mode,
+            status.max_target_c,
+            status.warning_temp_c,
+            status.emergency_cutoff_c,
+        )
         return status
 
     def stop(self) -> None:
+        LOGGER.info("V2 session stopping")
         self._stop_heartbeat()
         try:
             self.client.close()
@@ -121,11 +160,32 @@ class V2Session:
 
     def _heartbeat_loop(self) -> None:
         failure = None
+        failures = 0
         try:
-            while not self._stop_event.wait(self.heartbeat_period_s):
+            # Never sleep or block past the loss deadline, so LOST is declared on time.
+            # The first retry after a failure goes out at once, later ones each period.
+            while not self._stop_event.wait(
+                0.0 if failures == 1 else min(self.heartbeat_period_s, self._time_to_loss())
+            ):
                 self._check_heartbeat()
-                # Supervision can expire while the heartbeat waits for the UART lock.
-                self.client.heartbeat(before_write=self._check_heartbeat)
+                try:
+                    # Supervision can expire while the heartbeat waits for the UART lock.
+                    # Only the loss deadline bounds that wait: a slow STATUS ahead of
+                    # the heartbeat must not eat its reply time.
+                    self.client.heartbeat(
+                        before_write=self._check_heartbeat,
+                        timeout_s=self._time_to_loss(),
+                        reply_timeout_s=self.HEARTBEAT_REPLY_TIMEOUT_S,
+                    )
+                    with self._state_lock:
+                        self._heartbeat_deadline = time.monotonic() + self.HEARTBEAT_LOSS_S
+                    failures = 0
+                except V2ClientError as exc:
+                    # A lost or corrupted reply is retried until the loss deadline;
+                    # transport errors (V2TransportError) are fatal immediately.
+                    self._check_heartbeat()
+                    failures += 1
+                    LOGGER.warning("Heartbeat failed, retrying: %s", exc)
         except (V2ClientError, V2TransportError) as exc:
             failure = str(exc)
         finally:

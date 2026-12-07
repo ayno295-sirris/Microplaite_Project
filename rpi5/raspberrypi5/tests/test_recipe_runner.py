@@ -367,6 +367,7 @@ def test_command_error_stops_once_and_skips_remaining_steps() -> None:
         )
     )
     wait_until_terminal(runner)
+    runner.close()  # ERROR becomes visible just before the worker sends the stop.
 
     assert calls == ["PUMP_START"]
     assert stops == [RecipeRunState.ERROR]

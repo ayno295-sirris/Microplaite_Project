@@ -2,9 +2,8 @@
 Type=Application
 Version=1.0
 Name=Microplaite Control
-Comment=Start the Microplaite Raspberry Pi interface
-Exec=@LAUNCHER@ --autostart --fullscreen
+Comment=Start the Microplaite Raspberry Pi interface under systemd supervision
+Exec=sh -c "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY && exec systemctl --user start @SERVICE@"
 Icon=applications-science
 Terminal=false
-StartupNotify=true
 X-GNOME-Autostart-enabled=true
