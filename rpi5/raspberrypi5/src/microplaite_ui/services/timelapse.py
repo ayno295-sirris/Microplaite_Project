@@ -25,6 +25,9 @@ from microplaite_ui.services.storage import (
 
 INTERNAL_STORAGE = INTERNAL_TIMELAPSE_STORAGE
 STORAGE_CHECK_INTERVAL_S = 1.0
+# A camera failure (USB dropout, worker restart in 8-12 s) skips one image and the
+# timelapse continues. It ends only after this many failures in a row: 5 min at 10 s.
+MAX_CONSECUTIVE_CAPTURE_FAILURES = 30
 # The GUI renders at 5 Hz. Mount detection and free space touch the USB key and
 # can block for seconds if it stalls, so they run in a background thread and the
 # GUI shows the last result, refreshed at most this often.
@@ -72,6 +75,7 @@ class _Metadata:
     frames_captured: int
     storage_dir: str
     disk_free_bytes_start: int
+    frames_skipped: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -294,6 +298,8 @@ class TimelapseService:
         started = self._clock()
         next_capture = started + settings.interval_s
         image_index = 1
+        consecutive_failures = 0
+        failed = False
         phase = "waiting for"
         check_mount = mount.check if mount is not None else None
         try:
@@ -310,15 +316,27 @@ class TimelapseService:
                 phase = "preparing or capturing"
                 self._set_snapshot(disk_free_bytes=self._check_free_space(session_dir))
                 filename = f"img_{image_index:06d}_{_stamp()}.jpg"
-                saved = self._capture_once(
-                    settings,
-                    session_dir / filename,
-                    for_test=False,
-                    capture_deadline=next_capture,
-                    mount=mount,
-                )
-                if saved is None:
-                    break
+                try:
+                    saved = self._capture_once(
+                        settings,
+                        session_dir / filename,
+                        for_test=False,
+                        capture_deadline=next_capture,
+                        mount=mount,
+                    )
+                except StorageError:
+                    raise
+                except Exception as exc:
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_CAPTURE_FAILURES:
+                        raise RuntimeError(
+                            f"{consecutive_failures} consecutive capture failures, last: {exc}"
+                        ) from exc
+                    self._skip_failed_capture(exc, image_index)
+                else:
+                    if saved is None:
+                        break
+                    consecutive_failures = 0
                 image_index += 1
                 next_capture += settings.interval_s
                 while next_capture - settings.light_duration_s <= self._clock():
@@ -327,12 +345,13 @@ class TimelapseService:
                     )
                     next_capture += settings.interval_s
         except Exception as exc:
+            failed = True
             self._report_error(exc, f"{phase} photo {image_index}, session={session_dir}")
         finally:
             self._safe_neopixel_off()
             self._finish_metadata(mount)
             snap = self.snapshot()
-            status = "error" if snap.error else "stopped"
+            status = "error" if failed or snap.status == "error" else "stopped"
             self._append_log(
                 f"timelapse ended: status={status}, photos={snap.frames_captured}, session={session_dir}"
             )
@@ -349,7 +368,9 @@ class TimelapseService:
         if not self._capture_lock.acquire(blocking=False):
             self._append_log("capture skipped because previous capture is still running")
             return destination
-        self._set_snapshot(capture_in_progress=True, status="capture in progress", error="", storage_error=False)
+        self._set_snapshot(capture_in_progress=True, status="capture in progress")
+        if for_test:
+            self._set_snapshot(error="", storage_error=False)
         try:
             if self._stop_event.is_set():
                 return None
@@ -384,6 +405,16 @@ class TimelapseService:
             self._safe_neopixel_off()
             self._set_snapshot(capture_in_progress=False)
             self._capture_lock.release()
+
+    def _skip_failed_capture(self, exc: Exception, image_index: int) -> None:
+        skipped = 1
+        if self._metadata is not None:
+            self._metadata.frames_skipped += 1
+            skipped = self._metadata.frames_skipped
+        message = f"{skipped} image(s) skipped after capture failures; last: {exc}"
+        self._append_log(f"photo {image_index} skipped, timelapse continues: {exc!r}", logging.WARNING)
+        self._set_snapshot(status="timelapse running", error=message)
+        self._update_metadata(self._snapshot.frames_captured)
 
     def _sleep_light(self, seconds: float) -> None:
         self._wait_until(self._clock() + max(0.0, seconds))
@@ -503,7 +534,7 @@ class TimelapseService:
                 mount.check()
         except StorageError as exc:
             context = f"finalizing metadata, session={self._metadata.storage_dir}"
-            if self.snapshot().error:
+            if self.snapshot().status == "error":
                 self._append_log(f"metadata not finalized: {context}; {exc.detail}", logging.WARNING)
             else:
                 self._report_error(exc, context)

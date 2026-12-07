@@ -405,3 +405,85 @@ def test_storage_info_is_read_in_background_and_cached(tmp_path, monkeypatch) ->
 
     assert service.snapshot(settings).disk_free_bytes > 0
     assert calls == ["internal"]
+
+
+def _clocked_service(capture, logs: list[str]) -> tuple[TimelapseService, list[float]]:
+    now = [0.0]
+    service = TimelapseService(
+        capture, lambda: None, lambda: None, lambda _percent: None, logs.append, clock=lambda: now[0],
+    )
+
+    def wait_until(deadline: float, _check_mount=None) -> bool:
+        now[0] = deadline
+        return not service._stop_event.is_set()
+
+    service._wait_until = wait_until
+    return service, now
+
+
+def test_failed_capture_skips_one_image_and_the_timelapse_continues(tmp_path) -> None:
+    attempts: list[str] = []
+    logs: list[str] = []
+
+    def capture(destination: Path) -> Path:
+        attempts.append(destination.name)
+        if len(attempts) == 2:
+            raise RuntimeError("Camera unavailable")
+        if len(attempts) == 4:
+            service._stop_event.set()
+        destination.write_bytes(b"fake-jpeg")
+        return destination
+
+    service, _now = _clocked_service(capture, logs)
+    service._metadata = timelapse_module._Metadata(
+        "start", None, 10.0, None, True, 50, 2.5, 0, str(tmp_path), 0,
+    )
+    service._set_snapshot(running=True)
+    service._run_timelapse(TimelapseSettings(interval_s=10.0, light_duration_s=2.5, infinite=True), tmp_path)
+
+    snap = service.snapshot()
+    assert [name[:10] for name in attempts] == ["img_000001", "img_000002", "img_000003", "img_000004"]
+    assert snap.frames_captured == 3
+    assert snap.status == "stopped"
+    assert snap.error == "1 image(s) skipped after capture failures; last: Camera unavailable"
+    assert any("photo 2 skipped, timelapse continues" in line for line in logs)
+    assert json.loads((tmp_path / "metadata.json").read_text())["frames_skipped"] == 1
+
+
+def test_timelapse_ends_after_too_many_consecutive_capture_failures(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(timelapse_module, "MAX_CONSECUTIVE_CAPTURE_FAILURES", 3)
+    attempts: list[int] = []
+
+    def capture(destination: Path) -> Path:
+        attempts.append(1)
+        if len(attempts) == 1:
+            destination.write_bytes(b"fake-jpeg")
+            return destination
+        raise RuntimeError("Camera unavailable")
+
+    service, _now = _clocked_service(capture, [])
+    service._set_snapshot(running=True)
+    service._run_timelapse(TimelapseSettings(interval_s=10.0, light_duration_s=2.5, infinite=True), tmp_path)
+
+    snap = service.snapshot()
+    assert len(attempts) == 4
+    assert snap.running is False
+    assert snap.status == "error"
+    assert snap.error == "3 consecutive capture failures, last: Camera unavailable"
+
+
+def test_storage_error_during_capture_still_stops_the_timelapse_at_once(tmp_path) -> None:
+    attempts: list[int] = []
+
+    def capture(destination: Path) -> Path:
+        attempts.append(1)
+        raise storage_module.StorageError("Timelapse storage folder unavailable", "write failed")
+
+    service, _now = _clocked_service(capture, [])
+    service._set_snapshot(running=True)
+    service._run_timelapse(TimelapseSettings(interval_s=10.0, light_duration_s=2.5, infinite=True), tmp_path)
+
+    snap = service.snapshot()
+    assert attempts == [1]
+    assert snap.status == "error"
+    assert snap.storage_error is True
