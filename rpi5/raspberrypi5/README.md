@@ -115,9 +115,12 @@ the session's working directory.
 
 Autostart diagnostics are appended to
 `~/MicroplaiteData/logs/autostart.log`. If the ESP32 is unavailable during
-startup, the application remains open in `DISCONNECTED`; connect the ESP32 and
-use the UI's `RECONNECT` button. It does not retry or resume hardware actions
-automatically.
+startup or the link is LOST, the application remains open and reopens the V2
+session on its own after 5 s, 10 s, 30 s, then every 60 s (PING, STATUS, SYNC
+only). The `RECONNECT` button does the same at once. Neither restarts the
+heater, the pump, the NeoPixel or a recipe. An active CSV log restarts in a new
+file, and a timestamped link-loss alarm stays on the status line until the
+operator presses `CLEAR ERROR` or restarts the heater.
 
 The application uses a per-user lock. A second manual or automatic launch is
 refused without disturbing the running instance. Closing the UI does not

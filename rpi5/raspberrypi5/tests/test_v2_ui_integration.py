@@ -24,6 +24,7 @@ from microplaite_ui.services.recipe_runner import (
     RecipeStatusSample,
 )
 from microplaite_ui.services.recipes import RecipeAction, RecipeDefinition, RecipeStep
+from microplaite_ui.services.status_csv_logger import StatusCsvLogger
 from microplaite_ui.ui.main_window import MainWindow
 
 
@@ -1834,7 +1835,7 @@ def test_newer_unconfirmed_status_is_not_hidden_after_pump_confirmation() -> Non
     assert controller.state.pump_readback_valid is False
 
 
-def test_lost_does_not_reconnect_until_operator_requests_it() -> None:
+def test_lost_waits_before_the_first_automatic_reconnect() -> None:
     controller, _, session = _ready_controller()
     session.state = SessionState.LOST
 
@@ -1844,6 +1845,118 @@ def test_lost_does_not_reconnect_until_operator_requests_it() -> None:
 
     assert session.open_calls == 1
     assert controller.state.session_state == "LOST"
+
+
+class FlakySession(RecordingSession):
+    fail_opens = 0
+
+    def open(self) -> V2Status:
+        if self.fail_opens:
+            self.fail_opens -= 1
+            self.state = SessionState.LOST
+            raise RuntimeError("USB unavailable")
+        return super().open()
+
+
+def _poll_until(controller: AppController, condition, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        controller.poll_serial()
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+_ACTUATOR_CALLS = {"heater_enable", "pump_start", "pump_set_rpm", "pump_prime", "neopixel_set"}
+
+
+def test_lost_session_reconnects_automatically_without_resuming_outputs(tmp_path) -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session), status_logger=StatusCsvLogger(tmp_path))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    controller.open_connection()
+    first_csv = controller.start_logging()
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+
+    assert controller.state.connected is False
+    assert controller.logging_active is False
+    assert controller.link_alarm.startswith("ESP32 link lost at ")
+
+    client.status_value = _status(
+        heater_mode="IDLE",
+        heater_output_percent=0.0,
+        heater_gpio_on=False,
+        pump_running=False,
+        system_state="READY",
+        comm_state="ACTIVE",
+    )
+    client.calls.clear()
+
+    assert _poll_until(controller, lambda: controller.state.connected)
+    assert session.stop_calls == 1
+    assert session.open_calls == 2
+    assert controller.state.session_state == "READY"
+    assert controller.state.heater_mode == "IDLE"
+    assert controller.state.pump_running is False
+    assert not any(call[0] in _ACTUATOR_CALLS for call in client.calls)
+    assert controller.logging_active is True
+    assert controller.logging_path != first_csv
+    assert "restored at" in controller.link_alarm
+
+    controller.clear_error()
+
+    assert controller.link_alarm == ""
+
+
+def test_failed_automatic_reconnects_back_off_and_keep_the_first_loss_time(caplog) -> None:
+    client = RecordingV2Client()
+    session = FlakySession(client)
+    controller = AppController(V2UiClient(session))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0, 0.05)
+    controller.open_connection()
+    session.fail_opens = 2
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    lost_at = controller.link_alarm.split(",")[0]
+
+    with caplog.at_level("WARNING"):
+        assert _poll_until(controller, lambda: controller.state.connected)
+
+    failures = [r.getMessage() for r in caplog.records if "reconnect attempt" in r.getMessage()]
+    assert failures == [
+        "Automatic ESP32 reconnect attempt 1 failed: USB unavailable",
+        "Automatic ESP32 reconnect attempt 2 failed: USB unavailable",
+    ]
+    assert session.open_calls == 2
+    assert controller.state.session_state == "READY"
+    assert controller.link_alarm.startswith(lost_at + ", restored at ")
+
+
+def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
+    controller, client, session = _ready_controller()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    session.state = SessionState.LOST
+    client.status_value = _status(system_state="READY", comm_state="ACTIVE")
+    assert _poll_until(controller, lambda: controller.state.connected)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    window._render()
+    app.processEvents()
+
+    assert "ESP32 link lost at" in window.bottom_status.text()
+    assert "restored at" in window.bottom_status.text()
+
+    controller.start_pid()
+    window._render()
+
+    assert "ESP32 link lost" not in window.bottom_status.text()
 
 
 def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
