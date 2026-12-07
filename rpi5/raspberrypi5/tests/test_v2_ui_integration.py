@@ -2155,3 +2155,24 @@ def test_late_gui_tick_is_logged(caplog) -> None:
     app.processEvents()
 
     assert "GUI thread was blocked for 1.5 s" in caplog.text
+
+
+def test_esp32_restart_seen_after_reconnect_raises_an_alarm_until_cleared() -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    client.status_value = _status(uptime_ms=5_000_000, system_state="READY", heater_mode="IDLE")
+    controller.open_connection()
+    assert controller.alarms == []
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    client.status_value = _status(uptime_ms=4_000, system_state="READY", heater_mode="IDLE")
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+
+    alarm = controller.alarms[-1]
+    assert alarm.startswith("ESP32 restarted before ")
+    assert "(uptime 5000 s -> 4 s)" in alarm
+    controller.clear_error()
+    assert not any(alarm.startswith("ESP32 restarted") for alarm in controller.alarms)

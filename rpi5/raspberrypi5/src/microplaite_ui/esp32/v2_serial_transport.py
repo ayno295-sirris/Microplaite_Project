@@ -43,6 +43,11 @@ class SerialV2Transport:
                 import serial
 
                 factory = serial.Serial
+            # Keep pyserial's default DTR/RTS handling. Linux raises both lines
+            # together on open, which the ESP32 auto-reset circuit ignores.
+            # Setting dtr=rts=False makes pyserial drop them one after the other,
+            # and that RTS-only moment resets the ESP32 (bench test 2026-12-07,
+            # audit 014): a reset clears the firmware fault latch.
             self._serial = factory(
                 port=self.port,
                 baudrate=self.baudrate,

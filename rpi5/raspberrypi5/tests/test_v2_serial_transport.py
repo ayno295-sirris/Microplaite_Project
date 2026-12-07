@@ -61,6 +61,7 @@ def test_serial_transport_opens_writes_reads_and_closes() -> None:
     transport.close()
 
     kwargs, serial = created[0]
+    # No dtr/rts arguments: forcing them low on open resets the ESP32 (audit 014).
     assert kwargs == {"port": "/dev/test", "baudrate": 115200, "timeout": 1.0, "write_timeout": 1.0}
     assert serial.writes == [b"\n", b'{"v":2}\n']
     assert serial.flush_count == 0
