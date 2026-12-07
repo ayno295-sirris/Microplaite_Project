@@ -315,11 +315,12 @@ class TimelapseService:
                     break
                 phase = "preparing or capturing"
                 self._set_snapshot(disk_free_bytes=self._check_free_space(session_dir))
-                filename = f"img_{image_index:06d}_{_stamp()}.jpg"
+                stamp = _stamp()
+                destination = self._hour_dir(session_dir, stamp) / f"img_{image_index:06d}_{stamp}.jpg"
                 try:
                     saved = self._capture_once(
                         settings,
-                        session_dir / filename,
+                        destination,
                         for_test=False,
                         capture_deadline=next_capture,
                         mount=mount,
@@ -405,6 +406,17 @@ class TimelapseService:
             self._safe_neopixel_off()
             self._set_snapshot(capture_in_progress=False)
             self._capture_lock.release()
+
+    def _hour_dir(self, session_dir: Path, stamp: str) -> Path:
+        # A FAT32 folder holds 65,536 entries and each long file name uses 4, so one
+        # folder overflows after ~16,000 images (45 h at 10 s). One folder per hour
+        # keeps it under 3,600 images even at the 1 s minimum interval.
+        path = session_dir / f"{stamp[:11]}h"
+        try:
+            path.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise StorageError("Timelapse storage folder could not be created", f"path={path}; {exc}") from exc
+        return path
 
     def _skip_failed_capture(self, exc: Exception, image_index: int) -> None:
         skipped = 1

@@ -1803,6 +1803,7 @@ class MainWindow(QMainWindow):
             try:
                 files.extend(base.glob("test_capture_*.jpg"))
                 files.extend(base.glob("timelapse_*/img_*.jpg"))
+                files.extend(base.glob("timelapse_*/*h/img_*.jpg"))
             except OSError:
                 continue
         if not files:

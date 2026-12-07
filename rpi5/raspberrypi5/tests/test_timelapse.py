@@ -88,7 +88,9 @@ def test_timelapse_session_writes_metadata(tmp_path, monkeypatch) -> None:
     assert metadata["frames_captured"] >= 1
     assert metadata["interval_s"] == 1.0
     assert metadata["end"] is not None
-    assert list(sessions[0].glob("img_*.jpg"))
+    images = list(sessions[0].glob("*h/img_*.jpg"))
+    assert images
+    assert all(image.parent.name == image.name[11:22] + "h" for image in images)
 
 
 def test_timelapse_start_refuses_when_live_video_is_running(tmp_path, monkeypatch) -> None:
@@ -487,3 +489,26 @@ def test_storage_error_during_capture_still_stops_the_timelapse_at_once(tmp_path
     assert attempts == [1]
     assert snap.status == "error"
     assert snap.storage_error is True
+
+
+def test_each_hour_gets_its_own_image_folder(tmp_path, monkeypatch) -> None:
+    stamps = iter(["20261207_235950", "20261208_000000", "20261208_000010"])
+    monkeypatch.setattr(timelapse_module, "_stamp", lambda: next(stamps))
+    saved: list[Path] = []
+
+    def capture(destination: Path) -> Path:
+        destination.write_bytes(b"fake-jpeg")
+        saved.append(destination)
+        if len(saved) == 3:
+            service._stop_event.set()
+        return destination
+
+    service, _now = _clocked_service(capture, [])
+    service._set_snapshot(running=True)
+    service._run_timelapse(TimelapseSettings(interval_s=10.0, light_duration_s=2.5, infinite=True), tmp_path)
+
+    assert [path.relative_to(tmp_path).as_posix() for path in saved] == [
+        "20261207_23h/img_000001_20261207_235950.jpg",
+        "20261208_00h/img_000002_20261208_000000.jpg",
+        "20261208_00h/img_000003_20261208_000010.jpg",
+    ]

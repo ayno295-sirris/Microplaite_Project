@@ -2194,3 +2194,25 @@ def test_sigterm_closes_the_window() -> None:
         signal.signal(signal.SIGTERM, previous)
 
     assert window.closed == 1
+
+
+def test_startup_preview_finds_the_latest_image_in_hourly_timelapse_folders(tmp_path) -> None:
+    from PySide6.QtGui import QColor, QImage
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    older = tmp_path / "timelapse_20261207_100000" / "img_000001_20261207_100010.jpg"
+    newer = tmp_path / "timelapse_20261207_110000" / "20261207_11h" / "img_000001_20261207_110010.jpg"
+    for index, path in enumerate((older, newer)):
+        path.parent.mkdir(parents=True)
+        image = QImage(8, 8, QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        assert image.save(str(path), "JPG")
+        os.utime(path, (1_000_000 + index, 1_000_000 + index))
+    window.timelapse_service.resolve_storage_path = lambda _mode: tmp_path
+
+    window._load_latest_picture_preview()
+    app.processEvents()
+
+    assert window._last_picture_path == str(newer)
