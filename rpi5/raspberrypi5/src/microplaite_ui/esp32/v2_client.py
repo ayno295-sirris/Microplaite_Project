@@ -283,7 +283,10 @@ class V2Client:
         # Heartbeat spends its budget waiting for the lock, writing and reading.
         # reply_timeout_s further limits the wait for the reply, counted from the write.
         if timeout_s is None:
-            self._request_lock.acquire()
+            # Every holder releases the lock within its own deadline; waiting longer
+            # than one request timeout means the UART is stuck.
+            if not self._request_lock.acquire(timeout=self.timeout_s):
+                raise V2TimeoutError(f"UART busy: {command} not sent within {self.timeout_s:.2f} s")
             deadline = self._clock() + self.timeout_s
         else:
             deadline = self._clock() + timeout_s

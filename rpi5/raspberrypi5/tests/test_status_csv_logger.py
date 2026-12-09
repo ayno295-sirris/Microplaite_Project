@@ -261,8 +261,9 @@ def test_logs_button_controls_csv_logging_and_displays_active_file(tmp_path) -> 
 
     assert controller.logging_active is True
     assert window.logs_button.text() == "STOP LOGGING"
-    assert "Enregistrement sous" in window.bottom_status.text()
-    assert str(tmp_path / "microplaite_2026-09-25_183045.csv") in window.bottom_status.text()
+    assert "Recording to microplaite_2026-09-25_183045.csv" in window.bottom_status.text()
+    assert f"in {tmp_path}" in window.bottom_status.text()
+    assert window.logging_chip.text() == "CSV recording"
 
     window.logs_button.click()
     app.processEvents()
@@ -303,8 +304,11 @@ def test_logging_falls_back_to_sd_card_without_usb_and_uses_usb_once_inserted(tm
     path = controller.logging_path
     assert path is not None and path.parent == sd_logs
     assert window.logs_button.text() == "STOP LOGGING"
-    assert "CSV logging on the SD card since " in window.bottom_status.text()
-    assert "Pas de clé USB détectée" in window.bottom_status.text()
+    # The ESP32 is not connected here: that alarm comes first, the SD card one is counted.
+    assert window.alarm_detail.text().endswith("(+1 more)")
+    assert "CSV logging on the SD card since " in window.alarm_bar.toolTip()
+    assert "No USB key detected" in window.alarm_bar.toolTip()
+    assert f"in {sd_logs}" in window.bottom_status.text()
     window.logs_button.click()
     controller.clear_error()
 
@@ -314,8 +318,9 @@ def test_logging_falls_back_to_sd_card_without_usb_and_uses_usb_once_inserted(tm
 
     path = controller.logging_path
     assert path is not None and path.parent == usb_mount / "Microplaite" / "logs"
-    assert str(path) in window.bottom_status.text()
-    assert "SD card" not in window.bottom_status.text()
+    assert f"Recording to {path.name}" in window.bottom_status.text()
+    assert f"in {path.parent}" in window.bottom_status.text()
+    assert "SD card" not in window.alarm_title.text()
     window.logs_button.click()
 
 

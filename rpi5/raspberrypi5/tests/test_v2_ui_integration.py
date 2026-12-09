@@ -1935,7 +1935,7 @@ def test_lost_session_reconnects_automatically_without_resuming_outputs(tmp_path
     client.calls.clear()
 
     assert _poll_until(controller, lambda: controller.state.connected)
-    assert session.stop_calls == 1
+    assert session.stop_calls == 0  # the serial port is kept open
     assert session.open_calls == 2
     assert controller.state.session_state == "READY"
     assert controller.state.heater_mode == "IDLE"
@@ -1988,13 +1988,16 @@ def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
     window._render()
     app.processEvents()
 
-    assert "ESP32 link lost at" in window.bottom_status.text()
-    assert "restored at" in window.bottom_status.text()
+    assert window.alarm_bar.objectName() == "alarmBarWarning"
+    assert "ESP32 link lost at" in window.alarm_title.text()
+    assert "restored at" in window.alarm_title.text()
+    assert window.clear_button.isVisibleTo(window)
 
     controller.start_pid()
     window._render()
 
-    assert "ESP32 link lost" not in window.bottom_status.text()
+    assert "ESP32 link lost" not in window.alarm_title.text()
+    assert window.alarm_bar.objectName() == "alarmBarNone"
 
 
 def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) -> None:
@@ -2082,7 +2085,7 @@ def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
 
     assert _poll_until(controller, lambda: controller.state.session_state == "READY")
     window._render()
-    assert session.stop_calls == 1
+    assert session.stop_calls == 0  # the serial port is kept open
     assert session.open_calls == 2
     assert controller.state.connected is True
     assert controller.state.session_state == "READY"
@@ -2155,3 +2158,24 @@ def test_late_gui_tick_is_logged(caplog) -> None:
     app.processEvents()
 
     assert "GUI thread was blocked for 1.5 s" in caplog.text
+
+
+def test_esp32_restart_seen_after_reconnect_raises_an_alarm_until_cleared() -> None:
+    client = RecordingV2Client()
+    session = RecordingSession(client)
+    controller = AppController(V2UiClient(session))
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    client.status_value = _status(uptime_ms=5_000_000, system_state="READY", heater_mode="IDLE")
+    controller.open_connection()
+    assert controller.alarms == []
+
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    client.status_value = _status(uptime_ms=4_000, system_state="READY", heater_mode="IDLE")
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+
+    alarm = controller.alarms[-1]
+    assert alarm.startswith("ESP32 restarted before ")
+    assert "(uptime 5000 s -> 4 s)" in alarm
+    controller.clear_error()
+    assert not any(alarm.startswith("ESP32 restarted") for alarm in controller.alarms)

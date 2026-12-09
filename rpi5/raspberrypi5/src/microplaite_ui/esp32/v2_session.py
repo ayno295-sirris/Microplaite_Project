@@ -7,7 +7,7 @@ import threading
 import time
 from enum import Enum
 
-from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Status
+from microplaite_ui.esp32.v2_client import V2Client, V2ClientError, V2Esp32Error, V2Status
 from microplaite_ui.esp32.v2_transport import V2TransportError
 
 DEFAULT_HEARTBEAT_PERIOD_S = 0.5
@@ -28,6 +28,9 @@ class V2Session:
     # The ESP32 acknowledges HEARTBEAT in 90-170 ms (bench trace 2026-12-03). A
     # short reply timeout plus an immediate retry recovers one lost reply in time.
     HEARTBEAT_REPLY_TIMEOUT_S = 0.75
+    # The heartbeat thread never waits past the loss deadline (2.5 s); this bound
+    # only guards against a thread stuck in a driver call.
+    THREAD_JOIN_TIMEOUT_S = 3.0
 
     def __init__(
         self,
@@ -102,9 +105,13 @@ class V2Session:
         previous_state = self.state
         if previous_state is SessionState.READY:
             raise RuntimeError("V2 session is already READY")
-        self._stop_heartbeat()
-        if previous_state is SessionState.LOST and self.client.is_open:
+        if not self._stop_heartbeat() and self.client.is_open:
+            # The stuck thread still holds the port: start again on a fresh one.
             self.client.close()
+        # After a loss the port is kept open unless a transport error closed it:
+        # open() then only resynchronizes the line. Closing a CP2102N port blocks
+        # 5 s in the kernel (cp210x purge request 0x12 times out, bench 2026-12-07).
+        reused_port = self.client.is_open
         try:
             self.client.open()
             self.client.ping()
@@ -113,6 +120,9 @@ class V2Session:
         except (V2ClientError, V2TransportError) as exc:
             LOGGER.warning("V2 session open failed: %s", exc)
             self._set_state(SessionState.LOST)
+            if reused_port and self.client.is_open:
+                # The kept port may be the fault: the next attempt opens a fresh one.
+                self.client.close()
             raise
 
         self.last_status = status
@@ -181,6 +191,10 @@ class V2Session:
                         self._heartbeat_deadline = time.monotonic() + self.HEARTBEAT_LOSS_S
                     failures = 0
                 except V2ClientError as exc:
+                    if isinstance(exc, V2Esp32Error) and exc.error == "NO_SESSION":
+                        # Not a lost reply: the ESP32 has already dropped the session
+                        # and stopped its outputs. A retry cannot revive it.
+                        raise V2ClientError("ESP32 reports NO_SESSION to HEARTBEAT") from exc
                     # A lost or corrupted reply is retried until the loss deadline;
                     # transport errors (V2TransportError) are fatal immediately.
                     self._check_heartbeat()
@@ -198,15 +212,24 @@ class V2Session:
         if self.state is not SessionState.READY or self._stop_event.is_set():
             raise V2ClientError("Heartbeat cancelled")
 
-    def _stop_heartbeat(self) -> None:
+    def _stop_heartbeat(self) -> bool:
+        """Return False when the heartbeat thread is still running after the bound."""
         self._stop_event.set()
         with self._state_lock:
             thread = self._heartbeat_thread
+        stopped = True
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            thread.join(self.THREAD_JOIN_TIMEOUT_S)
+            if thread.is_alive():
+                LOGGER.error(
+                    "Heartbeat thread still running %.1f s after stop; closing the port anyway",
+                    self.THREAD_JOIN_TIMEOUT_S,
+                )
+                stopped = False
         with self._state_lock:
             if self._heartbeat_thread is thread:
                 self._heartbeat_thread = None
+        return stopped
 
     def _set_state(self, state: SessionState) -> None:
         with self._state_lock:

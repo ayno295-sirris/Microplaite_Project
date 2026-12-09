@@ -60,6 +60,7 @@ from microplaite_ui.services.storage import (
     unique_path,
 )
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
+from microplaite_ui.ui.fonts import load_fonts
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
@@ -205,9 +206,10 @@ class MainWindow(QMainWindow):
     preview_refresh_requested = Signal()
     photo_finished = Signal()
 
-    CAMERA_HOME_PREVIEW_SIZE = (464, 348)
+    CAMERA_HOME_PREVIEW_SIZE = (336, 252)
     CAMERA_TEST_PREVIEW_SIZE = (468, 351)
-    CAMERA_FULL_PREVIEW_SIZE = (784, 588)
+    CAMERA_FULL_PREVIEW_SIZE = (688, 516)
+    CAMERA_LAST_IMAGE_SIZE = (240, 180)
     CAMERA_ZOOM_MIN = 1.0
     CAMERA_ZOOM_MAX = 5.0
     CAMERA_ZOOM_STEP = 0.25
@@ -219,6 +221,25 @@ class MainWindow(QMainWindow):
     PAGE_TIMELAPSE = 4
     PAGE_CAMERA = 5
     PAGE_RECIPES = 6
+
+    PAGE_NAMES = {
+        PAGE_HOME: "Overview",
+        PAGE_TEMPERATURE: "Temperature",
+        PAGE_THERMAL: "Thermal control",
+        PAGE_PUMP: "Peristaltic pump",
+        PAGE_TIMELAPSE: "Timelapse",
+        PAGE_CAMERA: "Camera",
+        PAGE_RECIPES: "Recipes",
+    }
+    # Bottom navigation: label and page; the temperature page belongs to "Thermal".
+    NAV_ITEMS = (
+        ("Overview", (PAGE_HOME,)),
+        ("Thermal", (PAGE_THERMAL, PAGE_TEMPERATURE)),
+        ("Pump", (PAGE_PUMP,)),
+        ("Camera", (PAGE_CAMERA,)),
+        ("Timelapse", (PAGE_TIMELAPSE,)),
+        ("Recipes", (PAGE_RECIPES,)),
+    )
 
     def __init__(
         self,
@@ -276,6 +297,11 @@ class MainWindow(QMainWindow):
             set_neopixel_brightness=self.controller.timelapse_neopixel_brightness,
             log=self._log_timelapse,
         )
+        if load_fonts():
+            # A style sheet font-family does not reach child widgets; a widget font does.
+            font = self.font()
+            font.setFamily("Inter")
+            self.setFont(font)
         self._load_latest_picture_preview()
         self._build()
         self.preview_refresh_requested.connect(self._refresh_camera_previews)
@@ -297,6 +323,13 @@ class MainWindow(QMainWindow):
         self.timer.start(DEFAULT_LOG_PERIOD_MS)
 
     def _build(self) -> None:
+        shell = QWidget()
+        shell.setObjectName("appShell")
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._top_bar())
+        layout.addWidget(self._alarm_bar())
         self.pages = QStackedWidget()
         self.home_page = self._build_home_page()
         self.temperature_page = self._build_temperature_page()
@@ -315,32 +348,135 @@ class MainWindow(QMainWindow):
             self.recipes_page,
         ):
             self.pages.addWidget(page)
-        self.setCentralWidget(self.pages)
+        layout.addWidget(self.pages, 1)
+        layout.addWidget(self._nav_bar())
+        self.pages.currentChanged.connect(self._page_changed)
+        self._page_changed(self.pages.currentIndex())
+        self.setCentralWidget(shell)
+
+    def _top_bar(self) -> QWidget:
+        """Always visible: title, ESP32 and CSV state, clock and the global STOP."""
+        bar = QWidget()
+        bar.setObjectName("topBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar.setFixedHeight(64)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 4, 16, 4)
+        row.setSpacing(12)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title_label = MaintenanceTitleLabel("Microplaite")
+        title_label.setObjectName("pageTitle")
+        title_label.maintenance_requested.connect(self._show_maintenance_dialog)
+        self.maintenance_title_label = title_label
+        title_box.addWidget(title_label)
+        subtitle = QHBoxLayout()
+        subtitle.setSpacing(10)
+        self.page_name_label = QLabel()
+        self.page_name_label.setObjectName("pageName")
+        port = QLabel()
+        port.setObjectName("portLabel")
+        self._port_labels.append(port)
+        subtitle.addWidget(self.page_name_label)
+        subtitle.addWidget(port)
+        subtitle.addStretch()
+        title_box.addLayout(subtitle)
+        row.addLayout(title_box)
+        row.addStretch()
+
+        status = QLabel("DISCONNECTED")
+        status.setObjectName("statusPillIdle")
+        status.setFixedWidth(170)
+        self._status_pills.append(status)
+        self.logging_chip = QLabel("CSV off")
+        self.logging_chip.setObjectName("chipNeutral")
+        self.logging_chip.setFixedWidth(170)
+        row.addWidget(status)
+        row.addWidget(self.logging_chip)
+        row.addStretch()
+
+        self.clock_label = QLabel("--:--")
+        self.clock_label.setObjectName("clockLabel")
+        row.addWidget(self.clock_label)
+        self.stop_button = self._button("STOP", "stopButtonCompact", 150, 52)
+        self.stop_button.clicked.connect(self._stop)
+        row.addWidget(self.stop_button)
+        return bar
+
+    def _alarm_bar(self) -> QFrame:
+        """Permanent alarm line: grey when quiet, orange for a consequence, red for an alarm."""
+        bar = QFrame()
+        bar.setObjectName("alarmBarNone")
+        bar.setFixedHeight(52)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 4, 16, 4)
+        row.setSpacing(12)
+        text = QVBoxLayout()
+        text.setSpacing(0)
+        self.alarm_title = QLabel("No active alarm")
+        self.alarm_title.setObjectName("alarmTitle")
+        self.alarm_detail = QLabel()
+        self.alarm_detail.setObjectName("alarmDetail")
+        for label in (self.alarm_title, self.alarm_detail):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            # Long alarm texts are clipped instead of widening the fixed-size window.
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            text.addWidget(label)
+        row.addLayout(text, 1)
+        self.reconnect_button = self._button("RECONNECT", "bannerButton", 170, 40)
+        self.reconnect_button.clicked.connect(self._reconnect)
+        self._reconnect_buttons.append(self.reconnect_button)
+        self.clear_button = self._button("CLEAR ERROR", "bannerButton", 170, 40)
+        self.clear_button.clicked.connect(self._clear_error)
+        row.addWidget(self.reconnect_button)
+        row.addWidget(self.clear_button)
+        self.alarm_bar = bar
+        return bar
+
+    def _nav_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("navBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar.setFixedHeight(72)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 6, 16, 10)
+        row.setSpacing(8)
+        self._nav_buttons: list[tuple[QPushButton, tuple[int, ...]]] = []
+        for label, pages in self.NAV_ITEMS:
+            button = QPushButton(label)
+            button.setObjectName("navButton")
+            button.setFixedHeight(56)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.clicked.connect(lambda _checked=False, page=pages[0]: self.pages.setCurrentIndex(page))
+            self._nav_buttons.append((button, pages))
+            row.addWidget(button)
+        self.recipes_button = self._nav_buttons[-1][0]
+        return bar
+
+    def _page_changed(self, index: int) -> None:
+        self.page_name_label.setText(self.PAGE_NAMES.get(index, ""))
+        for button, pages in self._nav_buttons:
+            self._set_object_name(button, "navButtonActive" if index in pages else "navButton")
 
     def _build_home_page(self) -> QWidget:
         root, layout = self._page_root()
-        layout.addLayout(self._header("Microplaite Control"))
-
         body = QHBoxLayout()
-        body.setSpacing(14)
+        body.setSpacing(12)
         body.addWidget(self._home_temperature_card())
 
-        body.addWidget(self._home_camera_card())
-
         side = QVBoxLayout()
-        side.setSpacing(14)
-        side.addSpacing(66)
-        side.addWidget(self._home_pump_card())
-        side.addWidget(self._home_timelapse_card())
-        side.addStretch()
+        side.setSpacing(12)
+        side.addWidget(self._home_camera_card())
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        cards.addWidget(self._home_pump_card())
+        cards.addWidget(self._home_timelapse_card())
+        cards.addWidget(self._home_logging_card())
+        side.addLayout(cards)
         body.addLayout(side)
         layout.addLayout(body)
-        layout.addLayout(self._home_actions())
-
-        self.bottom_status = QLabel()
-        self.bottom_status.setObjectName("bottomStatus")
-        self.bottom_status.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.bottom_status)
+        layout.addStretch()
 
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("logBox")
@@ -351,200 +487,159 @@ class MainWindow(QMainWindow):
         return root
 
     def _home_temperature_card(self) -> ClickableCard:
-        card = self._clickable_card("temperatureCard", 464, 430)
+        card = self._clickable_card("temperatureCard", 680, 516)
         card.clicked.connect(self.show_temperature_page)
         box = QVBoxLayout(card)
-        box.setContentsMargins(18, 14, 18, 12)
-        box.setSpacing(6)
+        box.setContentsMargins(20, 14, 20, 14)
+        box.setSpacing(8)
 
         top = QHBoxLayout()
-        top.addWidget(self._caption("Thermal control"))
+        top.setSpacing(8)
+        top.addWidget(self._caption("THERMAL CONTROL"))
         top.addStretch()
         self.home_thermo_dot = self._status_dot()
         self.home_thermo_label = self._small_text("Thermocouple --")
         top.addWidget(self.home_thermo_dot)
         top.addWidget(self.home_thermo_label)
-        box.addLayout(top)
-        summary = QVBoxLayout()
-        summary.setSpacing(5)
-        temp_box = QVBoxLayout()
-        temp_box.setSpacing(6)
-        temp_box.addWidget(self._small_text("Current temperature"))
-
-        self.home_temp_value = QLabel("--.- °C")
-        self.home_temp_value.setObjectName("temperatureValue")
-        self.home_temp_value.setMinimumWidth(400)
-        temp_box.addWidget(self.home_temp_value)
-        summary.addLayout(temp_box)
-
-        controls = QVBoxLayout()
-        controls.setSpacing(5)
-        controls.addWidget(self._small_text("Setpoint"))
-        self.home_setpoint = QLabel("--.-- °C")
-        self.home_setpoint.setObjectName("mediumValue")
-        self.home_setpoint.setMinimumWidth(240)
-        self.home_setpoint.setFixedHeight(44)
-        controls.addWidget(self.home_setpoint)
-        nudge = QHBoxLayout()
-        nudge.setSpacing(10)
-        self.home_target_minus_button = self._setpoint_button("-", lambda: self._nudge_target(-0.1))
-        self.home_target_plus_button = self._setpoint_button("+", lambda: self._nudge_target(0.1))
-        nudge.addWidget(self.home_target_minus_button)
-        nudge.addWidget(self.home_target_plus_button)
-        nudge.addStretch()
-        controls.addLayout(nudge)
-        controls.addStretch()
-        control_row = QHBoxLayout()
-        control_row.setSpacing(22)
-        action = QVBoxLayout()
-        action.setSpacing(6)
+        top.addSpacing(8)
         self.start_button = self._button("START", "primaryButton", 200, 48)
         self.start_button.clicked.connect(self._toggle_pid)
-        action.addWidget(self.start_button)
-        action.addSpacing(4)
-        action.addWidget(self._small_text("Heater output"))
+        top.addWidget(self.start_button)
+        box.addLayout(top)
+
+        values = QHBoxLayout()
+        values.setSpacing(24)
+        measured = QVBoxLayout()
+        measured.setSpacing(0)
+        measured.addWidget(self._caption("MEASURED"))
+        self.home_temp_value = QLabel("--.- °C")
+        self.home_temp_value.setObjectName("temperatureValue")
+        self.home_temp_value.setMinimumWidth(340)
+        measured.addWidget(self.home_temp_value)
+        measured.addStretch()
+        values.addLayout(measured)
+
+        controls = QVBoxLayout()
+        controls.setSpacing(4)
+        controls.addWidget(self._caption("SETPOINT"))
+        setpoint = QHBoxLayout()
+        setpoint.setSpacing(8)
+        self.home_setpoint = QLabel("--.-- °C")
+        self.home_setpoint.setObjectName("mediumValue")
+        self.home_setpoint.setMinimumWidth(140)
+        self.home_setpoint.setFixedHeight(44)
+        self.home_target_minus_button = self._setpoint_button("-", lambda: self._nudge_target(-0.1))
+        self.home_target_plus_button = self._setpoint_button("+", lambda: self._nudge_target(0.1))
+        setpoint.addWidget(self.home_setpoint)
+        setpoint.addWidget(self.home_target_minus_button)
+        setpoint.addWidget(self.home_target_plus_button)
+        controls.addLayout(setpoint)
+        controls.addSpacing(4)
+        controls.addWidget(self._caption("HEATER OUTPUT"))
+        heater = QHBoxLayout()
+        heater.setSpacing(12)
         self.home_heater = QLabel("--.- %")
         self.home_heater.setObjectName("metricValue")
         self.home_heater.setFixedHeight(30)
-        action.addWidget(self.home_heater)
         self.home_heater_bar = self._progress()
-        self.home_heater_bar.setFixedWidth(170)
-        action.addWidget(self.home_heater_bar)
-        action.addStretch()
-        control_row.addLayout(action)
-        control_row.addLayout(controls)
-        control_row.addStretch()
-        summary.addLayout(control_row)
-        box.addLayout(summary)
+        self.home_heater_bar.setFixedWidth(140)
+        heater.addWidget(self.home_heater)
+        heater.addWidget(self.home_heater_bar)
+        heater.addStretch()
+        controls.addLayout(heater)
+        values.addLayout(controls)
+        values.addStretch()
+        box.addLayout(values)
 
-        trend = self._small_text("Temperature trend")
+        trend = QLabel("TEMPERATURE · LAST 5 MIN")
         trend.setObjectName("trendLabel")
         box.addWidget(trend)
         self.home_temp_plot, _, _ = self._plot(mini=True)
-        self.home_temp_plot.setFixedHeight(82)
-        box.addWidget(self.home_temp_plot)
+        box.addWidget(self.home_temp_plot, 1)
         return card
 
-    def _home_thermal_card(self) -> ClickableCard:
-        card = self._clickable_card("thermalCard", 432, 162)
-        card.clicked.connect(self.show_thermal_page)
+    def _home_side_card(self, object_name: str, caption: str, width: int) -> tuple[ClickableCard, QVBoxLayout]:
+        card = self._clickable_card(object_name, width, 192)
         box = QVBoxLayout(card)
-        box.setContentsMargins(18, 14, 18, 14)
-        box.setSpacing(7)
-        top = QHBoxLayout()
-        top.addWidget(self._caption("Thermal control"))
-        top.addStretch()
-        top.addWidget(self._small_text("Tap for PID settings"))
-        box.addLayout(top)
-
-        setpoint = QHBoxLayout()
-        value_box = QVBoxLayout()
-        value_box.addWidget(self._small_text("Setpoint"))
-        self.home_setpoint = QLabel("--.-- °C")
-        self.home_setpoint.setObjectName("mediumValue")
-        value_box.addWidget(self.home_setpoint)
-        setpoint.addLayout(value_box)
-        setpoint.addStretch()
-        setpoint.addWidget(self._small_button("-", lambda: self._nudge_target(-0.1)))
-        setpoint.addWidget(self._small_button("+", lambda: self._nudge_target(0.1)))
-        box.addLayout(setpoint)
-
-        heater = QHBoxLayout()
-        heater.addWidget(self._small_text("Heater output"))
-        self.home_heater = QLabel("--.- %")
-        self.home_heater.setObjectName("metricValue")
-        heater.addWidget(self.home_heater)
-        self.home_heater_bar = self._progress()
-        self.home_heater_bar.setFixedWidth(122)
-        heater.addWidget(self.home_heater_bar)
-        box.addLayout(heater)
-        return card
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(6)
+        box.addWidget(self._caption(caption))
+        return card, box
 
     def _home_pump_card(self) -> ClickableCard:
-        card = self._clickable_card("pumpCard", 232, 118)
+        card, box = self._home_side_card("pumpCard", "PUMP", 166)
         card.clicked.connect(self.show_pump_page)
-        box = QVBoxLayout(card)
-        box.setContentsMargins(16, 12, 16, 10)
-        box.setSpacing(4)
-        top = QHBoxLayout()
-        top.addWidget(self._caption("Peristaltic pump"))
-        top.addStretch()
-        top.addWidget(self._tiny_text("Tap"))
-        box.addLayout(top)
-        row = QHBoxLayout()
+        status = QHBoxLayout()
+        status.setSpacing(6)
         self.home_pump_dot = self._status_dot()
         self.home_pump_status = self._small_text("Stopped")
+        status.addWidget(self.home_pump_dot)
+        status.addWidget(self.home_pump_status)
+        status.addStretch()
+        box.addLayout(status)
+        box.addStretch()
         self.home_pump_rpm = QLabel("0 RPM")
         self.home_pump_rpm.setObjectName("metricValue")
-        row.addWidget(self.home_pump_dot)
-        row.addWidget(self.home_pump_status)
-        row.addStretch()
-        row.addWidget(self.home_pump_rpm)
-        box.addLayout(row)
+        box.addWidget(self.home_pump_rpm)
         return card
 
     def _home_timelapse_card(self) -> ClickableCard:
-        card = self._clickable_card("timelapseCard", 232, 118)
+        card, box = self._home_side_card("timelapseCard", "TIMELAPSE", 166)
         card.clicked.connect(self.show_timelapse_page)
-        box = QVBoxLayout(card)
-        box.setContentsMargins(16, 12, 16, 10)
-        box.setSpacing(4)
-        box.addWidget(self._caption("Timelapse"))
-        row = QHBoxLayout()
+        status = QHBoxLayout()
+        status.setSpacing(6)
         self.home_timelapse_dot = self._status_dot()
         self.home_timelapse_status = self._small_text("Stopped")
+        status.addWidget(self.home_timelapse_dot)
+        status.addWidget(self.home_timelapse_status)
+        status.addStretch()
+        box.addLayout(status)
+        box.addStretch()
         self.home_timelapse_count = QLabel("0")
         self.home_timelapse_count.setObjectName("metricValue")
-        row.addWidget(self.home_timelapse_dot)
-        row.addWidget(self.home_timelapse_status)
-        row.addStretch()
-        row.addWidget(self.home_timelapse_count)
-        box.addLayout(row)
+        box.addWidget(self.home_timelapse_count)
+        box.addWidget(self._small_text("images"))
+        return card
+
+    def _home_logging_card(self) -> QFrame:
+        card = self._plain_card("loggingCard", 200, 192)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(6)
+        box.addWidget(self._caption("DATA LOGGING"))
+        self.bottom_status = QLabel()
+        self.bottom_status.setObjectName("bottomStatus")
+        self.bottom_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.bottom_status.setWordWrap(True)
+        self.bottom_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        # A long CSV path is clipped instead of widening the card.
+        self.bottom_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        box.addWidget(self.bottom_status, 1)
+        self.logs_button = self._button("START LOGGING", "secondaryButton", 172, 46)
+        self.logs_button.clicked.connect(self._toggle_logging)
+        box.addWidget(self.logs_button)
         return card
 
     def _home_camera_card(self) -> ClickableCard:
-        card = self._clickable_card("cameraCard", 516, 430)
+        card = self._clickable_card("cameraCard", 556, 312)
         card.clicked.connect(self.show_camera_page)
         box = QVBoxLayout(card)
-        box.setContentsMargins(18, 12, 18, 14)
+        box.setContentsMargins(16, 12, 16, 12)
         box.setSpacing(6)
         row = QHBoxLayout()
-        row.addWidget(self._caption("Camera preview"))
+        row.addWidget(self._caption("CAMERA"))
         row.addStretch()
         self.home_camera_badge = QLabel("No image")
         self.home_camera_badge.setObjectName("previewBadge")
         row.addWidget(self.home_camera_badge)
-        row.addWidget(self._small_text("Tap to open camera screen"))
         box.addLayout(row)
         self.home_camera_preview = self._camera_view("USB camera not connected", "cameraPreview")
         self.home_camera_preview.setFixedSize(*self.CAMERA_HOME_PREVIEW_SIZE)
         box.addWidget(self.home_camera_preview, 1, Qt.AlignCenter)
         return card
 
-    def _home_actions(self) -> QHBoxLayout:
-        actions = QHBoxLayout()
-        actions.setSpacing(14)
-        self.stop_button = self._button("STOP", "stopButtonCompact", 330, 52)
-        self.clear_button = self._button("CLEAR ERROR", "secondaryButton", 260, 52)
-        self.logs_button = self._button("START LOGGING", "secondaryButton", 180, 52)
-        self.recipes_button = self._button("RECIPES", "secondaryButton", 180, 52)
-        self.stop_button.clicked.connect(self._stop)
-        self.clear_button.clicked.connect(self._clear_error)
-        self.logs_button.clicked.connect(self._toggle_logging)
-        self.recipes_button.clicked.connect(self.show_recipes_page)
-        for button in (
-            self.stop_button,
-            self.clear_button,
-            self.logs_button,
-            self.recipes_button,
-        ):
-            actions.addWidget(button)
-        actions.addStretch()
-        return actions
-
     def _build_temperature_page(self) -> QWidget:
         root, layout = self._page_root()
-        layout.addWidget(self._detail_header("Temperature dashboard"))
 
         row = QHBoxLayout()
         row.setSpacing(16)
@@ -605,7 +700,7 @@ class MainWindow(QMainWindow):
         graph_box.setContentsMargins(22, 16, 22, 16)
         graph_box.addWidget(self._title_small("Live temperature · last 5 minutes"))
         self.temperature_plot, _, _ = self._plot(mini=False)
-        self.temperature_plot.setFixedHeight(360)
+        self.temperature_plot.setFixedHeight(300)
         graph_box.addWidget(self.temperature_plot)
         layout.addWidget(graph_card, 1)
         layout.addStretch()
@@ -630,6 +725,8 @@ class MainWindow(QMainWindow):
             self.recipe_preview.viewport(), QScroller.ScrollerGestureType.TouchGesture
         )
 
+        # The shell top bar already holds STOP, the ESP32 state and navigation.
+        form.recipes_header.setVisible(False)
         form.recipes_back_button.clicked.connect(self.show_home_page)
         form.recipes_reconnect_button.clicked.connect(self._reconnect)
         form.recipes_global_stop_button.clicked.connect(self._stop)
@@ -679,78 +776,123 @@ class MainWindow(QMainWindow):
 
     def _build_thermal_page(self) -> QWidget:
         root, layout = self._page_root()
-        layout.addWidget(self._detail_header("Thermal control"))
+        body = QHBoxLayout()
+        body.setSpacing(12)
 
-        top = QHBoxLayout()
-        top.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        self.thermal_graph_card = self._plain_card("card", width=780, height=404)
+        graph_box = QVBoxLayout(self.thermal_graph_card)
+        graph_box.setContentsMargins(20, 14, 20, 12)
+        graph_box.setSpacing(6)
+        graph_header = QHBoxLayout()
+        graph_header.addWidget(self._caption("TEMPERATURE · LAST 5 MIN"))
+        graph_header.addStretch()
+        graph_header.addWidget(self._small_text("━ Measured     ╌ Setpoint"))
+        graph_box.addLayout(graph_header)
+        self.thermal_plot, _, _ = self._plot(mini=False)
+        graph_box.addWidget(self.thermal_plot, 1)
+        left.addWidget(self.thermal_graph_card)
+
+        diagnostics = QHBoxLayout()
+        diagnostics.setSpacing(12)
+        self.thermal_sensor = QLabel("--")
+        self.thermal_fault = QLabel("--")
+        self.thermal_gpio = QLabel("--")
+        self.thermal_error = QLabel("--")
+        for caption, widget, detail in (
+            ("THERMOCOUPLE", self.thermal_sensor, "MAX31856, type K"),
+            ("FAULT FLAG", self.thermal_fault, "MAX31856 fault register"),
+            ("HEATER GPIO14", self.thermal_gpio, "MOSFET gate"),
+            ("LAST ERROR", self.thermal_error, "Reported by the ESP32"),
+        ):
+            widget.setObjectName("footerValue")
+            widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            card = self._plain_card("card", 186, 100)
+            box = QVBoxLayout(card)
+            box.setContentsMargins(14, 10, 14, 10)
+            box.setSpacing(2)
+            box.addWidget(self._caption(caption))
+            box.addWidget(widget)
+            box.addWidget(self._tiny_text(detail))
+            diagnostics.addWidget(card)
+        left.addLayout(diagnostics)
+        body.addLayout(left)
+
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        self.thermal_hero_card = self._plain_card("card", width=456, height=324)
+        hero_box = QVBoxLayout(self.thermal_hero_card)
+        hero_box.setContentsMargins(20, 14, 20, 14)
+        hero_box.setSpacing(6)
+        line = QHBoxLayout()
+        line.addWidget(self._caption("PID CONTROL"))
+        line.addStretch()
+        self.thermal_mode_small = QLabel("IDLE")
+        self.thermal_mode_small.setObjectName("chipNeutral")
+        line.addWidget(self.thermal_mode_small)
+        hero_box.addLayout(line)
+
+        measured = QHBoxLayout()
+        measured.setSpacing(12)
         self.thermal_temp_value = QLabel("--.- °C")
         self.thermal_temp_value.setObjectName("detailTempValue")
+        measured.addWidget(self.thermal_temp_value)
+        measured.addStretch()
         self.thermal_thermo_dot = self._status_dot()
         self.thermal_thermo_label = self._small_text("Thermocouple --")
-        self.thermal_mode_small = self._small_text("IDLE")
-        self.thermal_hero_card = self._plain_card("card", width=420, height=150)
-        hero_box = QVBoxLayout(self.thermal_hero_card)
-        hero_box.setContentsMargins(24, 16, 24, 16)
-        line = QHBoxLayout()
-        line.addWidget(self._caption("Temperature control"))
-        line.addStretch()
-        line.addWidget(self.thermal_thermo_dot)
-        line.addWidget(self.thermal_thermo_label)
-        hero_box.addLayout(line)
-        hero_box.addWidget(self.thermal_temp_value)
-        hero_box.addWidget(self.thermal_mode_small)
-        top.addWidget(self.thermal_hero_card)
+        measured.addWidget(self.thermal_thermo_dot)
+        measured.addWidget(self.thermal_thermo_label)
+        hero_box.addLayout(measured)
 
+        heater = QHBoxLayout()
+        heater.setSpacing(10)
+        heater.addWidget(self._small_text("Heater"))
+        self.thermal_heater_value = QLabel("--.- %")
+        self.thermal_heater_value.setObjectName("metricValue")
+        self.thermal_heater_bar = self._progress()
+        heater.addWidget(self.thermal_heater_value)
+        heater.addWidget(self.thermal_heater_bar, 1)
+        hero_box.addLayout(heater)
+
+        hero_box.addWidget(self._caption("SETPOINT"))
+        setpoint = QHBoxLayout()
+        setpoint.setSpacing(8)
+        self.thermal_target_minus_button = self._setpoint_compact_button("-", lambda: self._nudge_target(-0.1))
+        self.thermal_target_plus_button = self._setpoint_compact_button("+", lambda: self._nudge_target(0.1))
         self.thermal_setpoint_value = QLabel("--.-- °C")
         self.thermal_setpoint_value.setObjectName("mediumValue")
-        setpoint_card = self._plain_card("card", width=250, height=150)
-        setpoint_box = QVBoxLayout(setpoint_card)
-        setpoint_box.setContentsMargins(18, 14, 18, 14)
-        setpoint_box.addWidget(self._caption("Setpoint"))
-        setpoint_box.addWidget(self.thermal_setpoint_value)
-        buttons = QHBoxLayout()
-        self.thermal_target_minus_button = self._small_button("-", lambda: self._nudge_target(-0.1))
-        self.thermal_target_plus_button = self._small_button("+", lambda: self._nudge_target(0.1))
-        buttons.addWidget(self.thermal_target_minus_button)
-        buttons.addWidget(self.thermal_target_plus_button)
-        buttons.addStretch()
-        setpoint_box.addLayout(buttons)
-        top.addWidget(setpoint_card)
+        self.thermal_setpoint_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        setpoint.addWidget(self.thermal_target_minus_button)
+        setpoint.addWidget(self.thermal_setpoint_value, 1)
+        setpoint.addWidget(self.thermal_target_plus_button)
+        hero_box.addLayout(setpoint)
+        self.thermal_limits_label = self._tiny_text("Step 0.1 °C")
+        hero_box.addWidget(self.thermal_limits_label)
+        hero_box.addStretch()
+        self.thermal_start_button = self._button("START", "primaryButton", 416, 52)
+        self.thermal_start_button.clicked.connect(self._toggle_pid)
+        hero_box.addWidget(self.thermal_start_button)
+        right.addWidget(self.thermal_hero_card)
 
-        self.thermal_heater_value = QLabel("--.- %")
-        self.thermal_heater_value.setObjectName("mediumValue")
-        self.thermal_heater_bar = self._progress()
-        heater_card = self._plain_card("card", width=250, height=150)
-        heater_box = QVBoxLayout(heater_card)
-        heater_box.setContentsMargins(18, 14, 18, 14)
-        heater_box.addWidget(self._caption("Heater output"))
-        heater_box.addWidget(self.thermal_heater_value)
-        heater_box.addWidget(self.thermal_heater_bar)
-        top.addWidget(heater_card)
-        top.addStretch()
-        layout.addLayout(top)
-
-        middle = QHBoxLayout()
-        middle.setSpacing(16)
-        self.pid_card = self._plain_card("card", width=450, height=290)
+        self.pid_card = self._plain_card("card", width=456, height=180)
         pid_box = QVBoxLayout(self.pid_card)
-        pid_box.setContentsMargins(22, 18, 22, 18)
-        pid_box.setSpacing(10)
-        pid_box.addWidget(self._title_small("PID parameters"))
+        pid_box.setContentsMargins(20, 12, 20, 12)
+        pid_box.setSpacing(2)
+        pid_box.addWidget(self._caption("PID PARAMETERS (FROM ESP32)"))
         pid_grid = QGridLayout()
-        pid_grid.setHorizontalSpacing(28)
-        pid_grid.setVerticalSpacing(6)
+        pid_grid.setHorizontalSpacing(16)
+        pid_grid.setVerticalSpacing(0)
         self.pid_value_labels: dict[str, QLabel] = {}
-        for row, (key, label) in enumerate(
+        for index, (key, label) in enumerate(
             (
                 ("kp", "Kp"),
                 ("ki", "Ki"),
                 ("kd", "Kd"),
+                ("integral", "PID integral"),
                 ("pid_limit", "PID limit"),
                 ("power_limit", "Power limit"),
                 ("safety_limit", "Safety limit"),
-                ("integral", "PID integral"),
-                ("error", "Last error"),
             )
         ):
             name = QLabel(label)
@@ -759,80 +901,38 @@ class MainWindow(QMainWindow):
             value.setObjectName("pidValue")
             value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.pid_value_labels[key] = value
-            pid_grid.addWidget(name, row, 0)
-            pid_grid.addWidget(value, row, 1)
-        pid_grid.setColumnStretch(0, 1)
+            row, column = index % 4, (index // 4) * 2
+            pid_grid.addWidget(name, row, column)
+            pid_grid.addWidget(value, row, column + 1)
         pid_grid.setColumnStretch(1, 1)
+        pid_grid.setColumnStretch(3, 1)
         pid_box.addLayout(pid_grid)
         pid_box.addStretch()
         self.pid_values = QLabel()
-        middle.addWidget(self.pid_card)
-
-        self.thermal_graph_card = self._plain_card("card", width=770, height=290)
-        graph_box = QVBoxLayout(self.thermal_graph_card)
-        graph_box.setContentsMargins(18, 14, 18, 14)
-        graph_box.setSpacing(8)
-        graph_box.addWidget(self._title_small("Live response preview"))
-        self.thermal_plot, _, _ = self._plot(mini=False)
-        self.thermal_plot.setFixedHeight(230)
-        graph_box.addWidget(self.thermal_plot, 1)
-        middle.addWidget(self.thermal_graph_card)
-        layout.addLayout(middle)
-
-        footer = QHBoxLayout()
-        footer.setSpacing(14)
-        self.thermal_sensor = QLabel("--")
-        self.thermal_fault = QLabel("--")
-        self.thermal_gpio = QLabel("--")
-        self.thermal_error = QLabel("--")
-        for label, widget, width in (
-            ("Sensor", self.thermal_sensor, 170),
-            ("Fault", self.thermal_fault, 170),
-            ("GPIO14", self.thermal_gpio, 170),
-            ("Last error", self.thermal_error, 250),
-        ):
-            widget.setObjectName("footerValue")
-            footer.addWidget(self._metric_card(label, widget, width=width, height=56))
-        footer.addStretch()
-        layout.addLayout(footer)
+        right.addWidget(self.pid_card)
+        body.addLayout(right)
+        layout.addLayout(body)
         layout.addStretch()
         return root
 
     def _build_pump_page(self) -> QWidget:
         root, layout = self._page_root()
-        layout.addWidget(self._detail_header("Peristaltic pump"))
+        body = QHBoxLayout()
+        body.setSpacing(12)
 
-        self.pump_control_card = self._plain_card("card", width=1180, height=490)
+        self.pump_control_card = self._plain_card("card", width=740, height=516)
         box = QVBoxLayout(self.pump_control_card)
-        box.setContentsMargins(30, 20, 30, 22)
+        box.setContentsMargins(24, 16, 24, 16)
         box.setSpacing(10)
-
-        status = QHBoxLayout()
-        status.addWidget(self._caption_large("Pump control"))
-        status.addSpacing(18)
-        self.pump_dot = self._status_dot()
-        self.pump_status = self._small_text("Stopped")
-        status.addWidget(self.pump_dot)
-        status.addWidget(self.pump_status)
-        status.addStretch()
-        status.addWidget(self._small_text("Reported speed"))
-        box.addLayout(status)
-
-        values = QHBoxLayout()
-        values.setSpacing(18)
-        target_box = QVBoxLayout()
-        target_box.setSpacing(0)
-        target_box.addWidget(self._small_text("SIGNED RPM SETPOINT"))
+        header = QHBoxLayout()
+        header.addWidget(self._caption("SPEED SETPOINT"))
+        header.addStretch()
+        header.addWidget(self._small_text("Longer T100 / WX10 · RS485"))
+        box.addLayout(header)
+        box.addWidget(self._small_text("Signed RPM: + clockwise, − counter-clockwise"))
         self.pump_target_rpm = QLabel("+50.0 RPM")
         self.pump_target_rpm.setObjectName("hugeValue")
-        target_box.addWidget(self.pump_target_rpm)
-        values.addLayout(target_box, 1)
-        self.pump_actual_rpm = QLabel("0 RPM")
-        self.pump_target_rpm.setObjectName("hugeValue")
-        self.pump_actual_rpm.setObjectName("mediumValue")
-        self.pump_actual_rpm.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        values.addWidget(self.pump_actual_rpm)
-        box.addLayout(values)
+        box.addWidget(self.pump_target_rpm)
 
         self.pump_slider = QSlider(Qt.Horizontal)
         self.pump_slider.setObjectName("rpmSlider")
@@ -844,14 +944,21 @@ class MainWindow(QMainWindow):
         self.pump_slider.valueChanged.connect(self._pump_slider_value_changed)
         self.pump_slider.sliderReleased.connect(self._end_pump_slider_gesture)
         box.addWidget(self.pump_slider)
+        scale = QHBoxLayout()
+        scale.addWidget(self._tiny_text("−100 RPM"))
+        scale.addStretch()
+        scale.addWidget(self._tiny_text("0"))
+        scale.addStretch()
+        scale.addWidget(self._tiny_text("+100 RPM"))
+        box.addLayout(scale)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(14)
-        self.pump_minus_button = self._button("-", "rpmStepButton", 104, 74)
-        self.pump_plus_button = self._button("+", "rpmStepButton", 104, 74)
+        steps = QHBoxLayout()
+        steps.setSpacing(12)
+        self.pump_minus_button = self._button("-", "rpmStepButton", 104, 72)
+        self.pump_plus_button = self._button("+", "rpmStepButton", 104, 72)
         self.pump_spin = QDoubleSpinBox()
         self.pump_spin.setObjectName("rpmSpinBox")
-        self.pump_spin.setFixedSize(230, 74)
+        self.pump_spin.setFixedSize(230, 72)
         self.pump_spin.setRange(-100.0, 100.0)
         self.pump_spin.setDecimals(1)
         self.pump_spin.setSingleStep(0.1)
@@ -861,36 +968,57 @@ class MainWindow(QMainWindow):
         self.pump_spin.editingFinished.connect(self._commit_pump_spin)
         self.pump_minus_button.clicked.connect(lambda: self._nudge_pump_target(-1))
         self.pump_plus_button.clicked.connect(lambda: self._nudge_pump_target(1))
-        actions.addWidget(self.pump_minus_button)
-        actions.addWidget(self.pump_spin)
-        actions.addWidget(self.pump_plus_button)
-        actions.addSpacing(20)
+        steps.addWidget(self.pump_minus_button)
+        steps.addWidget(self.pump_spin)
+        steps.addWidget(self.pump_plus_button)
+        steps.addStretch()
+        box.addLayout(steps)
+        box.addStretch()
+
+        actions = QHBoxLayout()
+        actions.setSpacing(12)
         for attribute, text, name, handler in (
             ("pump_start_button", "START PUMP", "primaryButton", self._start_pump),
             ("pump_stop_button", "STOP PUMP", "stopButtonSmall", self._stop_pump),
             ("pump_prime_button", "PRIME", "secondaryButton", self._prime_pump),
         ):
-            width = 210 if attribute != "pump_prime_button" else 160
+            width = 220 if attribute != "pump_prime_button" else 180
             button = self._button(text, name, width, 72)
             button.clicked.connect(handler)
             setattr(self, attribute, button)
             actions.addWidget(button)
         actions.addStretch()
         box.addLayout(actions)
+        body.addWidget(self.pump_control_card)
 
+        self.pump_status_card = self._plain_card("card", width=496, height=516)
+        status_box = QVBoxLayout(self.pump_status_card)
+        status_box.setContentsMargins(20, 16, 20, 16)
+        status_box.setSpacing(8)
+        status = QHBoxLayout()
+        status.addWidget(self._caption("PUMP STATUS"))
+        status.addStretch()
+        self.pump_dot = self._status_dot()
+        self.pump_status = self._small_text("Stopped")
+        status.addWidget(self.pump_dot)
+        status.addWidget(self.pump_status)
+        status_box.addLayout(status)
+        status_box.addWidget(self._caption("REPORTED SPEED"))
+        self.pump_actual_rpm = QLabel("0 RPM")
+        self.pump_actual_rpm.setObjectName("mediumValue")
+        status_box.addWidget(self.pump_actual_rpm)
         self.pump_info = QLabel()
         self.pump_info.setObjectName("infoText")
         self.pump_info.setWordWrap(True)
-        self.pump_info.setMinimumHeight(70)
-        box.addWidget(self.pump_info)
-
-        layout.addWidget(self.pump_control_card, 0, Qt.AlignHCenter)
+        self.pump_info.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        status_box.addWidget(self.pump_info, 1)
+        body.addWidget(self.pump_status_card)
+        layout.addLayout(body)
         layout.addStretch()
         return root
 
     def _build_timelapse_page(self) -> QWidget:
         root, layout = self._page_root()
-        layout.addWidget(self._detail_header("Timelapse"))
 
         tab_row = QHBoxLayout()
         tab_row.setSpacing(10)
@@ -906,14 +1034,12 @@ class MainWindow(QMainWindow):
         tab_row.addWidget(self.timelapse_test_tab)
         tab_row.addWidget(self.start_timelapse_button)
         tab_row.addWidget(self.stop_timelapse_button)
-        tab_row.addStretch()
-        layout.addLayout(tab_row)
-
         self.timelapse_error = QLabel("")
         self.timelapse_error.setObjectName("infoText")
-        self.timelapse_error.setFixedHeight(22)
         self.timelapse_error.setWordWrap(True)
-        layout.addWidget(self.timelapse_error)
+        self.timelapse_error.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        tab_row.addWidget(self.timelapse_error, 1)
+        layout.addLayout(tab_row)
 
         self.timelapse_stack = QStackedWidget()
         self.timelapse_stack.addWidget(self._build_timelapse_acquisition_tab())
@@ -925,13 +1051,17 @@ class MainWindow(QMainWindow):
         root = QWidget()
         body = QHBoxLayout(root)
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(16)
+        body.setSpacing(12)
 
-        self.timelapse_acquisition_card = self._plain_card("card", width=604, height=420)
+        self.timelapse_acquisition_card = self._plain_card("card", width=618, height=458)
         box = QVBoxLayout(self.timelapse_acquisition_card)
-        box.setContentsMargins(18, 14, 18, 14)
-        box.setSpacing(6)
-        box.addWidget(self._caption_large("Acquisition settings"))
+        box.setContentsMargins(20, 14, 20, 14)
+        box.setSpacing(8)
+        settings_header = QHBoxLayout()
+        settings_header.addWidget(self._caption("SETTINGS"))
+        settings_header.addStretch()
+        settings_header.addWidget(self._small_text("Locked while the timelapse runs"))
+        box.addLayout(settings_header)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -1012,7 +1142,7 @@ class MainWindow(QMainWindow):
         light_stabilization_control.addWidget(self.light_stabilization_minus_button)
         light_stabilization_control.addWidget(self.light_stabilization_spin)
         light_stabilization_control.addWidget(self.light_stabilization_plus_button)
-        grid.addWidget(self._small_text("LED stabilization before capture (ms)"), 3, 0)
+        grid.addWidget(self._small_text("LED warm-up (ms)"), 3, 0)
         grid.addLayout(light_stabilization_control, 3, 1, 1, 2)
 
         self.total_duration_spin = QSpinBox()
@@ -1046,18 +1176,20 @@ class MainWindow(QMainWindow):
         self.timelapse_path = QLabel("")
         self.timelapse_path.setObjectName("infoText")
         self.timelapse_path.setWordWrap(True)
+        self.timelapse_path.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        box.addStretch()
         box.addWidget(self.timelapse_path)
 
         body.addWidget(self.timelapse_acquisition_card)
 
-        self.timelapse_status_card = self._plain_card("card", width=604, height=420)
+        self.timelapse_status_card = self._plain_card("card", width=618, height=458)
         status_box = QVBoxLayout(self.timelapse_status_card)
-        status_box.setContentsMargins(22, 16, 22, 16)
+        status_box.setContentsMargins(20, 14, 20, 14)
         status_box.setSpacing(8)
-        status_box.addWidget(self._caption_large("Acquisition status"))
+        status_box.addWidget(self._caption("ACQUISITION"))
         metrics = QGridLayout()
-        metrics.setHorizontalSpacing(12)
-        metrics.setVerticalSpacing(6)
+        metrics.setHorizontalSpacing(24)
+        metrics.setVerticalSpacing(2)
         self.timelapse_status = QLabel("Stopped")
         self.timelapse_status.setObjectName("mediumValue")
         self.timelapse_frames = QLabel("0")
@@ -1066,25 +1198,40 @@ class MainWindow(QMainWindow):
         self.timelapse_free.setObjectName("footerValue")
         self.timelapse_estimate = QLabel("--")
         self.timelapse_estimate.setObjectName("footerValue")
-        for row, (label, widget) in enumerate(
+        for index, (label, widget) in enumerate(
             (
-                ("Status", self.timelapse_status),
-                ("Frames", self.timelapse_frames),
-                ("Disk free", self.timelapse_free),
-                ("Estimate", self.timelapse_estimate),
+                ("STATUS", self.timelapse_status),
+                ("IMAGES", self.timelapse_frames),
+                ("DISK FREE", self.timelapse_free),
+                ("ESTIMATE", self.timelapse_estimate),
             )
         ):
-            metrics.addWidget(self._small_text(label), row, 0)
-            metrics.addWidget(widget, row, 1)
+            row, column = (index // 2) * 2, index % 2
+            metrics.addWidget(self._caption(label), row, column)
+            metrics.addWidget(widget, row + 1, column)
+        metrics.setColumnStretch(0, 1)
+        metrics.setColumnStretch(1, 1)
         status_box.addLayout(metrics)
+        status_box.addSpacing(6)
 
+        last = QHBoxLayout()
+        last.setSpacing(16)
+        self.timelapse_last_preview = self._camera_view("No image", "cameraPreview")
+        self.timelapse_last_preview.setFixedSize(*self.CAMERA_LAST_IMAGE_SIZE)
+        last.addWidget(self.timelapse_last_preview, 0, Qt.AlignmentFlag.AlignTop)
+        last_text = QVBoxLayout()
+        last_text.setSpacing(4)
+        last_text.addWidget(self._caption("LATEST IMAGE"))
         self.timelapse_last_file = QLabel("Last file: -")
-        self.timelapse_last_file.setObjectName("infoText")
+        self.timelapse_last_file.setObjectName("smallText")
         self.timelapse_last_file.setWordWrap(True)
-        status_box.addWidget(self.timelapse_last_file)
+        self.timelapse_last_file.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        last_text.addWidget(self.timelapse_last_file)
+        last_text.addStretch()
+        last.addLayout(last_text, 1)
+        status_box.addLayout(last)
         status_box.addStretch()
         body.addWidget(self.timelapse_status_card)
-        body.addStretch()
         return root
 
     def _build_timelapse_test_tab(self) -> QWidget:
@@ -1093,15 +1240,15 @@ class MainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(16)
 
-        self.test_photo_controls_card = self._plain_card("card", width=440, height=500)
+        self.test_photo_controls_card = self._plain_card("card", width=440, height=460)
         controls = QVBoxLayout(self.test_photo_controls_card)
-        controls.setContentsMargins(22, 16, 22, 16)
-        controls.setSpacing(8)
+        controls.setContentsMargins(20, 12, 20, 12)
+        controls.setSpacing(5)
         controls.addWidget(self._caption_large("Test photo"))
 
         live_controls = QHBoxLayout()
-        self.start_live_button = self._button("START LIVE", "okButton", 190, 50)
-        self.stop_live_button = self._button("STOP LIVE", "secondaryButton", 190, 50)
+        self.start_live_button = self._button("START LIVE", "okButton", 190, 46)
+        self.stop_live_button = self._button("STOP LIVE", "secondaryButton", 190, 46)
         self.start_live_button.clicked.connect(self._start_live_video)
         self.stop_live_button.clicked.connect(self._stop_live_video)
         live_controls.addWidget(self.start_live_button)
@@ -1127,8 +1274,8 @@ class MainWindow(QMainWindow):
         self.test_neopixel_status.setObjectName("footerValue")
         controls.addWidget(self.test_neopixel_status)
         neo_buttons = QHBoxLayout()
-        self.test_neopixel_on_button = self._button("ON", "okButton", 190, 48)
-        self.test_neopixel_off_button = self._button("OFF", "secondaryButton", 190, 48)
+        self.test_neopixel_on_button = self._button("ON", "okButton", 190, 44)
+        self.test_neopixel_off_button = self._button("OFF", "secondaryButton", 190, 44)
         self.test_neopixel_on_button.clicked.connect(lambda: self._set_neopixel_enabled(True))
         self.test_neopixel_off_button.clicked.connect(lambda: self._set_neopixel_enabled(False))
         neo_buttons.addWidget(self.test_neopixel_on_button)
@@ -1149,8 +1296,8 @@ class MainWindow(QMainWindow):
         )
         test_brightness_control = QHBoxLayout()
         test_brightness_control.setSpacing(8)
-        self.test_brightness_minus_button = self._button("-", "fieldStepButton", 78, 48)
-        self.test_brightness_plus_button = self._button("+", "fieldStepButton", 78, 48)
+        self.test_brightness_minus_button = self._button("-", "fieldStepButton", 78, 44)
+        self.test_brightness_plus_button = self._button("+", "fieldStepButton", 78, 44)
         self.test_brightness_minus_button.clicked.connect(
             lambda: self._nudge_numeric_field(self.test_brightness_spin, -1)
         )
@@ -1163,12 +1310,12 @@ class MainWindow(QMainWindow):
         controls.addWidget(self._small_text("Intensity"))
         controls.addLayout(test_brightness_control)
 
-        self.test_capture_button = self._button("TEST CAPTURE", "primaryButton", 392, 54)
+        self.test_capture_button = self._button("TEST CAPTURE", "primaryButton", 400, 48)
         self.test_capture_button.clicked.connect(self._test_capture)
         controls.addWidget(self.test_capture_button)
         body.addWidget(self.test_photo_controls_card)
 
-        self.test_photo_preview_card = self._plain_card("card", width=540, height=420)
+        self.test_photo_preview_card = self._plain_card("card", width=540, height=440)
         preview_box = QVBoxLayout(self.test_photo_preview_card)
         preview_box.setContentsMargins(18, 18, 18, 18)
         preview_box.setSpacing(8)
@@ -1199,32 +1346,48 @@ class MainWindow(QMainWindow):
 
     def _build_camera_page(self) -> QWidget:
         root, layout = self._page_root()
-        nav = QHBoxLayout()
-        self.camera_back_button = self._button("BACK", "secondaryButton", 120, 56)
-        self.camera_start_live_button = self._button("START LIVE", "okButton", 180, 56)
-        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 180, 56)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        controls_card = self._plain_card("card", width=360, height=516)
+        controls = QVBoxLayout(controls_card)
+        controls.setContentsMargins(18, 14, 18, 14)
+        controls.setSpacing(8)
+        header = QHBoxLayout()
+        header.addWidget(self._caption("LIVE VIDEO"))
+        header.addStretch()
         self.camera_preview_badge = QLabel("No image")
         self.camera_preview_badge.setObjectName("previewBadge")
-        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 52, 46)
-        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 52, 46)
-        self.camera_zoom_label = QLabel("100%")
-        self.camera_zoom_label.setObjectName("previewBadge")
-        self.camera_back_button.clicked.connect(self.show_home_page)
+        header.addWidget(self.camera_preview_badge)
+        controls.addLayout(header)
+        live = QHBoxLayout()
+        live.setSpacing(8)
+        self.camera_start_live_button = self._button("START LIVE", "okButton", 158, 52)
+        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 158, 52)
         self.camera_start_live_button.clicked.connect(self._start_live_video)
         self.camera_stop_live_button.clicked.connect(self._stop_live_video)
+        live.addWidget(self.camera_start_live_button)
+        live.addWidget(self.camera_stop_live_button)
+        controls.addLayout(live)
+
+        controls.addSpacing(6)
+        controls.addWidget(self._caption("ZOOM"))
+        zoom = QHBoxLayout()
+        zoom.setSpacing(8)
+        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 64, 48)
+        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 64, 48)
+        self.camera_zoom_label = QLabel("100%")
+        self.camera_zoom_label.setObjectName("previewBadge")
         self.camera_zoom_out_button.clicked.connect(self._zoom_camera_out)
         self.camera_zoom_in_button.clicked.connect(self._zoom_camera_in)
-        nav.addWidget(self.camera_back_button)
-        nav.addWidget(self.camera_start_live_button)
-        nav.addWidget(self.camera_stop_live_button)
-        nav.addWidget(self.camera_preview_badge)
-        nav.addWidget(self.camera_zoom_out_button)
-        nav.addWidget(self.camera_zoom_label)
-        nav.addWidget(self.camera_zoom_in_button)
-        nav.addStretch()
-        layout.addLayout(nav)
-        video_row = QHBoxLayout()
-        video_row.setSpacing(10)
+        zoom.addWidget(self.camera_zoom_out_button)
+        zoom.addWidget(self.camera_zoom_label)
+        zoom.addWidget(self.camera_zoom_in_button)
+        zoom.addStretch()
+        controls.addLayout(zoom)
+
+        controls.addSpacing(6)
+        controls.addWidget(self._caption("VIDEO RECORDING"))
         self.camera_record_video_check = QCheckBox("Record video")
         self.camera_record_video_check.toggled.connect(self._set_record_video_enabled)
         self.camera_video_storage_combo = self._video_storage_combo()
@@ -1232,67 +1395,48 @@ class MainWindow(QMainWindow):
         self.camera_video_status = QLabel("Video: display only")
         self.camera_video_status.setObjectName("tinyText")
         self.camera_video_status.setWordWrap(True)
-        video_row.addWidget(self.camera_record_video_check)
-        video_row.addWidget(self.camera_video_storage_combo)
-        video_row.addWidget(self.camera_video_status, 1)
-        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 108, 46)
-        self.camera_neopixel_off_button = self._button(
-            "LED OFF",
-            "secondaryButton",
-            108,
-            46,
-        )
+        self.camera_video_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        controls.addWidget(self.camera_record_video_check)
+        controls.addWidget(self.camera_video_storage_combo)
+        controls.addWidget(self.camera_video_status)
+
+        controls.addSpacing(6)
+        controls.addWidget(self._caption("LIGHT (NEOPIXEL)"))
+        light = QHBoxLayout()
+        light.setSpacing(8)
+        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 158, 48)
+        self.camera_neopixel_off_button = self._button("LED OFF", "secondaryButton", 158, 48)
         self.camera_neopixel_on_button.clicked.connect(
             lambda: self._set_neopixel_enabled(True)
         )
         self.camera_neopixel_off_button.clicked.connect(
             lambda: self._set_neopixel_enabled(False)
         )
+        light.addWidget(self.camera_neopixel_on_button)
+        light.addWidget(self.camera_neopixel_off_button)
+        controls.addLayout(light)
         self.camera_keep_neopixel_on_check = QCheckBox("Keep NeoPixel On")
         self.camera_keep_neopixel_on_check.toggled.connect(
             self._set_neopixel_keep_on
         )
-        video_row.addWidget(self.camera_neopixel_on_button)
-        video_row.addWidget(self.camera_neopixel_off_button)
-        video_row.addWidget(self.camera_keep_neopixel_on_check)
-        layout.addLayout(video_row)
+        controls.addWidget(self.camera_keep_neopixel_on_check)
+        controls.addStretch()
+        body.addWidget(controls_card)
+
         self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
         self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
-        layout.addWidget(self.camera_preview, 1, Qt.AlignCenter)
+        body.addWidget(self.camera_preview, 0, Qt.AlignCenter)
+        body.addStretch()
+        layout.addLayout(body)
         return root
 
     def _page_root(self) -> tuple[QWidget, QVBoxLayout]:
         root = QWidget()
         root.setObjectName("appRoot")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(20, 12, 20, 12)
+        layout.setContentsMargins(16, 8, 16, 8)
         layout.setSpacing(8)
         return root, layout
-
-    def _header(self, title: str) -> QHBoxLayout:
-        row = QHBoxLayout()
-        title_label = MaintenanceTitleLabel(title)
-        title_label.setObjectName("pageTitle")
-        title_label.maintenance_requested.connect(self._show_maintenance_dialog)
-        self.maintenance_title_label = title_label
-        port = QLabel()
-        port.setObjectName("portLabel")
-        status = QLabel("DISCONNECTED")
-        status.setObjectName("statusPillIdle")
-        status.setFixedSize(150, 40)
-        reconnect = self._button("RECONNECT", "secondaryButton", 150, 44)
-        reconnect.clicked.connect(self._reconnect)
-        self._port_labels.append(port)
-        self._status_pills.append(status)
-        self._reconnect_buttons.append(reconnect)
-        if not hasattr(self, "reconnect_button"):
-            self.reconnect_button = reconnect
-        row.addWidget(title_label)
-        row.addStretch()
-        row.addWidget(port)
-        row.addWidget(reconnect)
-        row.addWidget(status)
-        return row
 
     def _show_maintenance_dialog(self) -> None:
         if self._maintenance_dialog is not None:
@@ -1384,50 +1528,6 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001 - closing must always continue
             LOGGER.exception("%s failed during close", label)
             self.controller.logs.append(f"{label} failed during close: {exc}")
-
-    def _detail_header(self, title: str) -> QWidget:
-        bar = QWidget()
-        bar.setObjectName("detailTopBar")
-        bar.setFixedHeight(72)
-        row = QHBoxLayout(bar)
-        row.setSpacing(12)
-        row.setContentsMargins(0, 0, 0, 0)
-        back = self._button("BACK", "secondaryButton", 118, 54)
-        back.clicked.connect(self.show_home_page)
-        title_label = QLabel(title)
-        title_label.setObjectName("pageTitle")
-        port = QLabel()
-        port.setObjectName("portLabel")
-        status = QLabel("DISCONNECTED")
-        status.setObjectName("statusPillIdle")
-        status.setFixedSize(150, 40)
-        reconnect = self._button("RECONNECT", "secondaryButton", 150, 54)
-        reconnect.clicked.connect(self._reconnect)
-        stop = self._button("STOP", "stopButtonCompact", 158, 64)
-        stop.clicked.connect(self._stop)
-        self._port_labels.append(port)
-        self._status_pills.append(status)
-        self._reconnect_buttons.append(reconnect)
-        row.addWidget(back)
-        row.addWidget(title_label)
-        row.addStretch()
-        row.addWidget(port)
-        row.addWidget(reconnect)
-        row.addWidget(status)
-        row.addWidget(stop)
-        return bar
-
-    def _detail_nav(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(12)
-        back = self._button("← BACK", "secondaryButton", 118, 56)
-        stop = self._button("STOP", "stopButton", 226, 104)
-        back.clicked.connect(self.show_home_page)
-        stop.clicked.connect(self._stop)
-        row.addWidget(back)
-        row.addStretch()
-        row.addWidget(stop)
-        return row
 
     def _clickable_card(self, object_name: str, width: int, height: int) -> ClickableCard:
         card = ClickableCard()
@@ -1522,7 +1622,7 @@ class MainWindow(QMainWindow):
 
     def _status_dot(self) -> QFrame:
         dot = QFrame()
-        dot.setObjectName("statusDotError")
+        dot.setObjectName("statusDotOff")
         dot.setFixedSize(12, 12)
         return dot
 
@@ -1542,14 +1642,16 @@ class MainWindow(QMainWindow):
         plot.showGrid(x=True, y=True, alpha=0.12 if mini else 0.18)
         if mini:
             plot.getPlotItem().hideAxis("bottom")
-            plot.getPlotItem().hideAxis("left")
         else:
             plot.setLabel("left", "Temperature", units="°C")
             plot.setLabel("bottom", "Time", units="s")
         plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        curve = plot.plot([], [], pen=pg.mkPen("#216ee5", width=3))
+        curve = plot.plot([], [], pen=pg.mkPen("#1f5fbf", width=3))
         target = pg.InfiniteLine(
-            pos=self._manual_target_c, angle=0, movable=False, pen=pg.mkPen("#149653", width=1)
+            pos=self._manual_target_c,
+            angle=0,
+            movable=False,
+            pen=pg.mkPen("#4a5563", width=1.5, style=Qt.PenStyle.DashLine),
         )
         plot.addItem(target)
         self._plot_curves.append(curve)
@@ -1644,16 +1746,20 @@ class MainWindow(QMainWindow):
     def _paint_camera_image(self) -> None:
         badge, message, dashboard, tooltip = self._dashboard_camera_content()
         image = self._preview_image()
+        with self._camera_image_lock:
+            last_picture = QImage(self._last_picture_image)
         previews = (self.camera_preview, self.timelapse_live_preview)
-        key = (dashboard.cacheKey(), image.cacheKey(), badge, message, tooltip, self._camera_notice,
+        key = (dashboard.cacheKey(), image.cacheKey(), last_picture.cacheKey(), badge, message, tooltip, self._camera_notice,
                self._camera_zoom, self._camera_pan_x, self._camera_pan_y,
-               self.home_camera_preview.size(), *(preview.size() for preview in previews))
+               self.home_camera_preview.size(), self.timelapse_last_preview.size(),
+               *(preview.size() for preview in previews))
         if key == self._camera_preview_key:
             return
         self._camera_preview_key = key
         self.home_camera_badge.setText(badge)
         self.home_camera_badge.setToolTip(tooltip)
         self._paint_preview(self.home_camera_preview, dashboard, message)
+        self._paint_preview(self.timelapse_last_preview, last_picture, "No image")
         for preview in previews:
             self._paint_preview(preview, image, self._camera_notice or "No image")
 
@@ -2336,7 +2442,7 @@ class MainWindow(QMainWindow):
         activation_allowed = self.controller.activation_allowed
         recipe_running = self.controller.recipe_progress.state is RecipeRunState.RUNNING
         manual_activation_allowed = activation_allowed and not recipe_running
-        for button in (self.start_button, self.temperature_start_button):
+        for button in (self.start_button, self.temperature_start_button, self.thermal_start_button):
             button.setEnabled(manual_activation_allowed)
             button.setText("STOP PID" if state.mode == "PID" else "START")
         for widget in (
@@ -2367,8 +2473,9 @@ class MainWindow(QMainWindow):
         is_v2 = bool(getattr(self.controller.client, "requires_active_session", False))
         reconnect_enabled = status in {"LOST", "DISCONNECTED"}
         for button in self._reconnect_buttons:
-            button.setVisible(is_v2)
+            button.setVisible(is_v2 and reconnect_enabled)
             button.setEnabled(is_v2 and reconnect_enabled)
+        self._render_alarm(state, status)
         self.log_view.setPlainText("\n".join(self.controller.logs))
         self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
 
@@ -2436,8 +2543,17 @@ class MainWindow(QMainWindow):
         port_status = state.comm_state or ("connected" if state.connected else "disconnected")
         for label in self._port_labels:
             label.setText(f"{state.port or '-'} {port_status}")
+        self.clock_label.setText(datetime.now().strftime("%H:%M"))
+        if self.controller.logging_active:
+            chip_text, chip_name = "CSV recording", "chipOk"
+        elif self.controller.logging_error:
+            chip_text, chip_name = "CSV error", "chipWarning"
+        else:
+            chip_text, chip_name = "CSV off", "chipNeutral"
+        self.logging_chip.setText(chip_text)
+        self._set_object_name(self.logging_chip, chip_name)
         for pill in self._status_pills:
-            pill.setText(status)
+            pill.setText(f"ESP32 {status}")
             object_name = {
                 "RUNNING": "statusPillRunning",
                 "READY": "statusPillIdle",
@@ -2448,6 +2564,47 @@ class MainWindow(QMainWindow):
                 "DISCONNECTED": "statusPillDisconnected",
             }[status]
             self._set_object_name(pill, object_name)
+
+    def _render_alarm(self, state: AppState, status: str) -> None:
+        """Red for a live alarm, orange for an event the operator must acknowledge."""
+        alarms = self.controller.alarms
+        clear_visible = True
+        if status == "LOST":
+            level, title = "Alarm", "ESP32 link lost"
+            detail = self.controller.link_alarm or "No status received from the ESP32."
+            clear_visible = False
+        elif status == "DISCONNECTED":
+            level, title = "Alarm", "ESP32 not connected"
+            detail = f"Serial port {state.port or '-'}. Check the USB cable to the ESP32."
+            clear_visible = False
+        elif status in {"ERROR", "FAULT"}:
+            level = "Alarm"
+            title = f"ESP32 {status.lower()}: {_error_text(state.last_error)}"
+            detail = "Check the bench, then press CLEAR ERROR."
+        elif alarms:
+            level = "Warning"
+            title, _, detail = alarms[0].partition(": ")
+            if len(alarms) > 1:
+                detail = f"{detail} (+{len(alarms) - 1} more)".lstrip()
+        elif self.controller.logging_error:
+            level, title, detail = "Warning", "CSV logging stopped", self.controller.logging_error
+        else:
+            level, title, detail = "None", "No active alarm", ""
+            clear_visible = False
+        hidden = [alarm for alarm in alarms if alarm != self.controller.link_alarm]
+        if level == "Alarm" and hidden:
+            detail = f"{detail} (+{len(hidden)} more)"
+        if self.alarm_bar.objectName() != f"alarmBar{level}":
+            self._set_object_name(self.alarm_bar, f"alarmBar{level}")
+            # The label colours come from the bar name: restyle them too.
+            for label in (self.alarm_title, self.alarm_detail):
+                label.style().unpolish(label)
+                label.style().polish(label)
+        self.alarm_title.setText(title)
+        self.alarm_detail.setText(detail)
+        self.alarm_detail.setVisible(bool(detail))
+        self.alarm_bar.setToolTip("\n".join(alarms))
+        self.clear_button.setVisible(clear_visible)
 
     def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
         """Last temperature only while the ESP32 link is up; otherwise it is stale."""
@@ -2464,37 +2621,30 @@ class MainWindow(QMainWindow):
         self.home_setpoint.setText(_temp(self._display_target_c()))
         self.home_heater.setText(_percent(state.heater_output_percent))
         self.home_heater_bar.setValue(round(state.heater_output_percent))
-        self._set_dot(self.home_thermo_dot, bool(sensor_valid))
+        self._set_object_name(
+            self.home_temp_value, "temperatureValue" if temp_c is not None else "temperatureValueStale"
+        )
+        self._set_dot(self.home_thermo_dot, bool(sensor_valid), alarm=sensor_valid is False)
         self.home_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         pump_status = _pump_status(state)
         self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
         self.home_pump_rpm.setText(
-            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "-- RPM"
+            _reported_rpm(state) if state.pump.readback is True else "-- RPM"
         )
         if self.controller.logging_active:
             path = self.controller.logging_path
-            logging_status = f"\nEnregistrement sous {path or ''}".rstrip()
+            logging_status = (
+                f"Recording to {path.name}\nin {path.parent}" if path is not None else "Recording"
+            )
             self.logs_button.setText("STOP LOGGING")
         elif self.controller.logging_error:
-            logging_status = f"\n{self.controller.logging_error}"
+            logging_status = self.controller.logging_error
             self.logs_button.setText("START LOGGING")
         else:
-            logging_status = "  |  Logging OFF"
+            logging_status = "Logging OFF"
             self.logs_button.setText("START LOGGING")
-        self.bottom_status.setText(
-            "Thermocouple {thermo}  |  Pump {pump}  |  Sensor {sensor}  |  "
-            "Fault {fault}  |  GPIO14 {gpio}  |  Last error {error}{logging}".format(
-                thermo=_flag(sensor_valid, "OK", "Invalid"),
-                pump=pump_status.lower(),
-                sensor=_flag(sensor_valid, "OK", "Invalid"),
-                fault=_flag(not state.fault if state.fault is not None else None, "OK", "Fault"),
-                gpio=_gpio(state.gpio14),
-                error=_error_text(state.last_error),
-                logging=logging_status,
-            )
-            + "".join(f"\n{alarm}" for alarm in self.controller.alarms)
-        )
+        self.bottom_status.setText(logging_status)
         self.logs_button.setToolTip(self.controller.logging_error or str(self.controller.logging_path or ""))
 
     def _render_temperature(self, state: AppState) -> None:
@@ -2502,7 +2652,7 @@ class MainWindow(QMainWindow):
         self.temperature_temp_value.setText(_temp(temp_c))
         self.temperature_target_value.setText(_temp(self._display_target_c()))
         self.temperature_heater_value.setText(_percent(state.heater_output_percent))
-        self._set_dot(self.temperature_thermo_dot, bool(sensor_valid))
+        self._set_dot(self.temperature_thermo_dot, bool(sensor_valid), alarm=sensor_valid is False)
         self.temperature_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
 
     def _render_thermal(self, state: AppState) -> None:
@@ -2512,11 +2662,17 @@ class MainWindow(QMainWindow):
         self.thermal_heater_value.setText(_percent(state.heater_output_percent))
         self.thermal_heater_bar.setValue(round(state.heater_output_percent))
         self.thermal_mode_small.setText("PID running" if state.mode == "PID" else state.mode)
+        self._set_object_name(self.thermal_mode_small, "chipOk" if state.mode == "PID" else "chipNeutral")
+        limits = "Step 0.1 °C"
+        if state.max_target_c is not None:
+            limits += f" · max {state.max_target_c:g} °C"
+        self.thermal_limits_label.setText(limits)
         self.thermal_sensor.setText(_flag(sensor_valid, "OK", "Invalid"))
         self.thermal_fault.setText(_flag(not state.fault if state.fault is not None else None, "OK", "Fault"))
         self.thermal_gpio.setText(_gpio(state.gpio14))
         self.thermal_error.setText(_error_text(state.last_error))
-        self._set_dot(self.thermal_thermo_dot, bool(sensor_valid))
+        self.thermal_error.setToolTip(_error_text(state.last_error))
+        self._set_dot(self.thermal_thermo_dot, bool(sensor_valid), alarm=sensor_valid is False)
         self.thermal_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
         self.pid_values.setText(
             "Kp      {kp}\n"
@@ -2542,16 +2698,15 @@ class MainWindow(QMainWindow):
         self.pid_value_labels["kd"].setText(_number(state.kd if state.kd is not None else state.pid_kd, 2))
         self.pid_value_labels["pid_limit"].setText(_number(state.pid_limit, 1, " %"))
         self.pid_value_labels["power_limit"].setText(_number(state.power_limit, 1, " %"))
-        self.pid_value_labels["safety_limit"].setText(_number(state.safety_limit, 2, " Â°C"))
+        self.pid_value_labels["safety_limit"].setText(_number(state.safety_limit, 2, " °C"))
         self.pid_value_labels["integral"].setText(_number(state.pid_integral, 3))
-        self.pid_value_labels["error"].setText(_error_text(state.last_error))
 
     def _render_pump(self, state: AppState) -> None:
         pump_status = _pump_status(state)
         self._set_dot(self.pump_dot, state.pump.readback is True and state.pump.running)
         self.pump_status.setText(pump_status)
         self.pump_actual_rpm.setText(
-            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "Unconfirmed"
+            _reported_rpm(state) if state.pump.readback is True else "Unconfirmed"
         )
         self.pump_target_rpm.setText(_signed_rpm(state.pump.target_rpm))
         self.pump_slider.blockSignals(True)
@@ -2562,11 +2717,16 @@ class MainWindow(QMainWindow):
         self.pump_slider.blockSignals(False)
         self.pump_spin.blockSignals(False)
         self.pump_info.setText(
-            "Status: {status}  |  Sent: {sent}\n"
-            "Last valid speed: {actual}  |  Target: {target}\n"
-            "Requested direction: {requested_direction}  |  "
-            "Reported direction: {reported_direction}  |  Readback: {readback}\n"
-            "Transition: {transition}  |  Full speed: {full_speed}  |  Error: {error}".format(
+            "Status: {status}\n"
+            "Sent: {sent}\n"
+            "Last valid speed: {actual}\n"
+            "Target: {target}\n"
+            "Requested direction: {requested_direction}\n"
+            "Reported direction: {reported_direction}\n"
+            "Readback: {readback}\n"
+            "Transition: {transition}\n"
+            "Full speed: {full_speed}\n"
+            "Error: {error}".format(
                 status=pump_status.lower(),
                 actual=_number(state.pump.last_confirmed_rpm, 1, " RPM"),
                 sent=_number(state.pump.sent_target_rpm, 1, " RPM"),
@@ -2610,7 +2770,7 @@ class MainWindow(QMainWindow):
         else:
             estimate = f"{snap.estimated_frames} images, ~{_bytes(snap.estimated_bytes)}"
         self.timelapse_estimate.setText(estimate)
-        self.timelapse_last_file.setText(f"Last file: {snap.last_file or '-'}")
+        self.timelapse_last_file.setText(snap.last_file or self._last_picture_path or "-")
         message = snap.error if snap.storage_error else self._timelapse_notice or snap.error
         if not message and settings.storage_mode == "external" and not snap.external_available:
             message = "External disk absent or not writable"
@@ -2743,8 +2903,9 @@ class MainWindow(QMainWindow):
             if xs:
                 plot.setXRange(max(0, xs[-1] - 300), max(10, xs[-1]), padding=0)
         if ys:
-            home_low = min(ys)
-            home_high = max(ys)
+            # The setpoint line stays in view, also while heating up from room temperature.
+            home_low = min(ys + [target_c])
+            home_high = max(ys + [target_c])
             if home_high - home_low < 1.0:
                 middle = (home_low + home_high) / 2
                 home_low, home_high = middle - 0.5, middle + 0.5
@@ -2753,8 +2914,10 @@ class MainWindow(QMainWindow):
                 home_high += 0.25
             self.home_temp_plot.setYRange(home_low, home_high, padding=0)
 
-    def _set_dot(self, dot: QFrame, ok: bool) -> None:
-        self._set_object_name(dot, "statusDotOk" if ok else "statusDotError")
+    def _set_dot(self, dot: QFrame, ok: bool, alarm: bool = False) -> None:
+        """Green when running or OK, red only for an alarm, grey otherwise."""
+        name = "statusDotOk" if ok else "statusDotError" if alarm else "statusDotOff"
+        self._set_object_name(dot, name)
 
     def _set_object_name(self, widget: QWidget, object_name: str) -> None:
         if widget.objectName() == object_name:
@@ -2792,6 +2955,12 @@ def _rpm_value(value: float) -> str:
 
 def _rpm(value: float) -> str:
     return f"{_rpm_value(value)} RPM"
+
+
+def _reported_rpm(state: AppState) -> str:
+    # The Longer status frame carries the drive's stored speed setting even when
+    # the pump is stopped (0.1 RPM after a stop): only a running pump turns.
+    return _rpm(state.pump.actual_rpm) if state.pump.running else "0 RPM"
 
 
 def _signed_rpm(value: float) -> str:

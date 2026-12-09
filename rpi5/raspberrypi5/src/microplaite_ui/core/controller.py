@@ -77,6 +77,8 @@ class AppController:
         self._run_marker = run_marker
         self._restart_alarm = ""
         self._storage_alarm = ""
+        self._esp32_restart_alarm = ""
+        self._esp32_uptime_ms: int | None = None
 
     def open_connection(self) -> AppState:
         self._cancel_pump_automation()
@@ -129,7 +131,8 @@ class AppController:
 
     @property
     def alarms(self) -> list[str]:
-        return [alarm for alarm in (self._restart_alarm, self.link_alarm, self._storage_alarm) if alarm]
+        alarms = (self._restart_alarm, self.link_alarm, self._esp32_restart_alarm, self._storage_alarm)
+        return [alarm for alarm in alarms if alarm]
 
     def _write_run_marker(self) -> None:
         if self._run_marker is not None:
@@ -242,9 +245,30 @@ class AppController:
             self._resume_logging = False
             self.start_logging()
 
+    def _check_esp32_restart(self, uptime_ms: object) -> None:
+        """Raise an alarm when the ESP32 uptime goes back (watchdog, power, reset).
+
+        The firmware does not keep its fault latch across a restart, so a thermal
+        fault latched before it would otherwise disappear without a trace.
+        """
+        if not isinstance(uptime_ms, int):
+            return
+        previous, self._esp32_uptime_ms = self._esp32_uptime_ms, uptime_ms
+        # millis() wraps after 49.7 days; that is not a restart.
+        if previous is None or uptime_ms >= previous or previous > 0xFFFFFFFF - 60_000:
+            return
+        self._esp32_restart_alarm = (
+            f"ESP32 restarted before {datetime.now():%Y-%m-%d %H:%M:%S} "
+            f"(uptime {previous // 1000} s -> {uptime_ms // 1000} s): "
+            "a fault latched before the restart is no longer reported"
+        )
+        LOGGER.warning("%s", self._esp32_restart_alarm)
+        self.logs.append(self._esp32_restart_alarm)
+
     def _acknowledge_alarms(self) -> None:
         self._restart_alarm = ""
         self._storage_alarm = ""
+        self._esp32_restart_alarm = ""
         if self._link_restored_at is not None:
             self._link_lost_at = None
             self._link_restored_at = None
@@ -826,7 +850,7 @@ class AppController:
         try:
             path = self._status_logger.start()
         except OSError as exc:
-            self.logging_error = f"Enregistrement impossible. {exc}"
+            self.logging_error = f"Logging failed. {exc}"
             LOGGER.warning("CSV logging could not start: %s", exc)
             self.logs.append(self.logging_error)
             return None
@@ -1182,6 +1206,7 @@ class AppController:
         ):
             self._cancel_pump_automation()
         if message.is_status and message.ok is True and self._is_v2:
+            self._check_esp32_restart(message.fields.get("uptime_ms"))
             self._recipe_status_sequence += 1
             sample = RecipeStatusSample(
                 sequence=self._recipe_status_sequence,
