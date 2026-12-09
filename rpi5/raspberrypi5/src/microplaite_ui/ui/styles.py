@@ -14,7 +14,6 @@ QWidget#appRoot,
 QWidget#RecipesPage {
     background: #e9edf1;
     color: #111820;
-    font-family: Inter, Segoe UI, Arial, sans-serif;
 }
 
 QLabel {
@@ -484,7 +483,7 @@ QSlider::handle:horizontal {
     border-radius: 19px;
 }
 
-QSlider:disabled::sub-page:horizontal {
+QSlider::sub-page:horizontal:disabled {
     background: #cfd6de;
 }
 

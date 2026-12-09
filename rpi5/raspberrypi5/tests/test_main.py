@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QPointF, QSize, Qt
 from PySide6.QtGui import (
     QEventPoint,
+    QFontInfo,
     QImage,
     QInputDevice,
     QMouseEvent,
@@ -1459,7 +1460,8 @@ def test_thermal_detail_layout_starts_high_and_fits_screen() -> None:
     assert window.thermal_hero_card.geometry().bottom() < SCREEN_HEIGHT
     assert window.thermal_error.parentWidget().geometry().bottom() <= SCREEN_HEIGHT
     assert window.pid_card.width() < 500
-    assert window.pid_card.height() >= 260
+    assert window.pid_card.height() >= 160
+    assert window.thermal_start_button.isVisible()
     assert window.thermal_graph_card.width() >= 740
     assert window.thermal_graph_card.height() >= 260
     assert window.thermal_plot.height() >= 220
@@ -1493,7 +1495,7 @@ def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
     assert window.light_stabilization_spin.value() == 2500
     assert window._timelapse_settings().light_duration_s == 2.5
     labels = {label.text() for label in window.timelapse_page.findChildren(QLabel)}
-    assert "LED stabilization before capture (ms)" in labels
+    assert "LED warm-up (ms)" in labels
     assert window.home_timelapse_status.text() == "Stopped"
     assert "Path:" in window.timelapse_path.text()
     assert window.timelapse_stack.currentIndex() == 0
@@ -2126,7 +2128,7 @@ def test_pump_page_uses_large_step_buttons() -> None:
     assert window.pump_plus_button.height() >= 70
 
 
-def test_pump_page_uses_single_wide_touch_first_control_card() -> None:
+def test_pump_page_puts_controls_left_and_status_right() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(AppController(FakeEsp32Client()))
     window.timer.stop()
@@ -2134,8 +2136,10 @@ def test_pump_page_uses_single_wide_touch_first_control_card() -> None:
     window.show()
     app.processEvents()
 
-    assert window.pump_control_card.width() >= 1100
-    assert window.pump_slider.width() >= 900
+    assert window.pump_control_card.width() >= 700
+    assert window.pump_slider.width() >= 650
+    assert window.pump_status_card.x() > window.pump_control_card.geometry().right()
+    assert window.pump_status_card.geometry().bottom() <= window.pump_page.height()
     assert window.pump_slider.height() >= 48
     assert window.pump_target_rpm.objectName() == "hugeValue"
     assert window.pump_start_button.width() >= 200
@@ -2268,3 +2272,12 @@ def test_video_stopped_for_disk_space_is_shown_until_the_next_live_video() -> No
 
     assert window.camera_video_status.text() == "Video stopped: 0.9 GiB free on /media/key, 1.0 GiB required"
     assert window.controller.logs[-1].startswith("Video stopped: ")
+
+
+def test_window_uses_the_bundled_inter_font() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+
+    assert QFontInfo(window.pump_target_rpm.font()).family() == "Inter"
+    window.close()
