@@ -118,6 +118,13 @@ class BootContract(unittest.TestCase):
         self.assertLess(heartbeat.index('if (!sessionActive()) return "NO_SESSION";'),
                         heartbeat.index("_lastHeartbeatMs = now;"))
 
+    def test_thermocouple_reads_do_not_block_the_heater_loop(self):
+        begin = body(source("src/services/TemperatureService.cpp"), "void TemperatureService::begin()")
+        mode = begin.index("_thermocouple.setConversionMode(MAX31856_CONTINUOUS);")
+        self.assertLess(mode, begin.index("delay(MAX31856_FIRST_CONVERSION_MS);"))
+        self.assertLess(begin.index("delay(MAX31856_FIRST_CONVERSION_MS);"), begin.index("_available = true;"))
+        self.assertLess(self.boot.index("_temperature.begin();"), self.boot.index("startLoopWatchdog();"))
+
 
 if __name__ == "__main__":
     unittest.main()

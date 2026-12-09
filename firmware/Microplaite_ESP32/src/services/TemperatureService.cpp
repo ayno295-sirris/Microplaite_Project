@@ -3,6 +3,8 @@
 #include "configPID.h"
 #include "pins.h"
 
+constexpr uint32_t MAX31856_FIRST_CONVERSION_MS = 250;
+
 TemperatureService::TemperatureService()
     : _thermocouple(PIN_MAX31856_CS, PIN_MAX31856_MOSI, PIN_MAX31856_MISO, PIN_MAX31856_SCK)
 {
@@ -22,6 +24,12 @@ void TemperatureService::begin()
     }
 
     _thermocouple.setThermocoupleType(MAX31856_TCTYPE_K);
+    // Continuous conversion: a read returns the latest result at once. The library's
+    // default one-shot read blocks loop() up to 250 ms, which stretched every heater
+    // pulse to a whole loop pass (~200 ms, 10 % of the 2 s window).
+    _thermocouple.setConversionMode(MAX31856_CONTINUOUS);
+    // The result registers read 0 until the first conversion ends; one-shot never took longer.
+    delay(MAX31856_FIRST_CONVERSION_MS);
     _available = true;
 }
 
