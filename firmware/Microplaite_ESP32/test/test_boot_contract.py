@@ -127,6 +127,11 @@ class BootContract(unittest.TestCase):
         self.assertLess(self.boot.index("Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);"),
                         self.boot.index("Serial.begin(SERIAL_BAUD);"))
 
+    def test_pid_keeps_its_integral_above_the_target(self):
+        pid = body(source("src/services/HeaterService.cpp"), "void HeaterService::updatePid(float temperatureC)")
+        self.assertNotIn("_pidIntegral = 0.0f;", pid)
+        self.assertIn("constrain(proportional + _pidIntegral + derivative, HEATER_OUTPUT_MIN_PERCENT, _pidOutputLimitPercent)", pid)
+
 
 if __name__ == "__main__":
     unittest.main()
