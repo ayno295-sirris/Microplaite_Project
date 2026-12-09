@@ -741,22 +741,24 @@ def test_layout_constants_fit_1280x720(tmp_path: Path) -> None:
     assert window.home_setpoint.sizeHint().width() <= window.home_setpoint.width()
     assert window.home_setpoint.sizeHint().height() <= window.home_setpoint.height()
     assert window.home_heater.sizeHint().height() <= window.home_heater.height()
-    assert window.home_heater.x() == window.start_button.x()
-    assert window.home_heater.y() > window.start_button.geometry().bottom()
+    assert window.home_heater.y() > window.home_setpoint.geometry().bottom()
     assert not hasattr(window, "home_system_status")
     temperature_cards = [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "temperatureCard"]
     camera_cards = [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "cameraCard"]
     pump_cards = [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "pumpCard"]
     timelapse_cards = [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "timelapseCard"]
+    logging_cards = [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "loggingCard"]
     assert camera_cards[0].width() >= 500
-    assert camera_cards[0].height() >= 420
-    assert abs(pump_cards[0].y() - camera_cards[0].y()) <= 2
-    assert abs(pump_cards[0].y() - temperature_cards[0].y()) <= 2
-    assert pump_cards[0].x() > camera_cards[0].geometry().right()
-    assert timelapse_cards[0].x() == pump_cards[0].x()
-    assert timelapse_cards[0].y() > pump_cards[0].geometry().bottom()
-    assert window.home_camera_preview.size().width() == 464
-    assert window.home_camera_preview.size().height() == 348
+    assert camera_cards[0].height() >= 300
+    assert abs(camera_cards[0].y() - temperature_cards[0].y()) <= 2
+    assert camera_cards[0].x() > temperature_cards[0].geometry().right()
+    for card in (pump_cards[0], timelapse_cards[0], logging_cards[0]):
+        assert card.y() > camera_cards[0].geometry().bottom()
+        assert card.geometry().bottom() <= window.home_page.height()
+    assert pump_cards[0].geometry().right() < timelapse_cards[0].x()
+    assert timelapse_cards[0].geometry().right() < logging_cards[0].x()
+    assert window.home_camera_preview.size().width() == 336
+    assert window.home_camera_preview.size().height() == 252
     window._camera_mode = "live"
     window.timelapse_service._set_snapshot(live_running=True)
     window._camera_image = QImage(320, 240, QImage.Format.Format_RGB32)
@@ -769,15 +771,11 @@ def test_layout_constants_fit_1280x720(tmp_path: Path) -> None:
     assert abs(preview_ratio - (4 / 3)) <= 0.02
     assert not [card for card in window.home_page.findChildren(QFrame) if card.objectName() == "thermalCard"]
     assert window.stop_button.isVisible()
-    assert window.clear_button.isVisible()
+    # STOP stays in the top bar above every page; CLEAR ERROR only shows with an alarm.
+    assert window.stop_button.mapTo(window, window.stop_button.rect().topLeft()).y() < 64
+    assert window.clear_button.isVisible() is False
     assert window.logs_button.isVisible()
     assert not hasattr(window, "refresh_button")
-    assert window.stop_button.y() > max(
-        temperature_cards[0].geometry().bottom(),
-        camera_cards[0].geometry().bottom(),
-    )
-    assert window.clear_button.y() == window.stop_button.y()
-    assert window.logs_button.y() == window.stop_button.y()
     assert window.log_view.geometry().bottom() <= window.home_page.height()
     assert window.logs_button.text() == "START LOGGING"
     window.logs_button.click()
@@ -792,12 +790,12 @@ def test_layout_constants_fit_1280x720(tmp_path: Path) -> None:
     assert window.logs_button.text() == "START LOGGING"
     assert window.log_view.isVisible() is False
 
-    window.setFixedSize(SCREEN_WIDTH, 640)
-    app.processEvents()
-    assert window.stop_button.y() > max(
-        temperature_cards[0].geometry().bottom(),
-        camera_cards[0].geometry().bottom(),
-    )
+    for button, pages in window._nav_buttons:
+        button.click()
+        app.processEvents()
+        assert window.pages.currentIndex() == pages[0]
+        assert button.objectName() == "navButtonActive"
+        assert window.stop_button.isVisible()
     assert window.log_view.isVisible() is False
 
 
@@ -1334,7 +1332,7 @@ def test_temperature_dashboard_has_pid_controls_and_no_footer_cards() -> None:
     target_card = window.temperature_target_minus_button.parentWidget()
     assert window.temperature_target_minus_button.geometry().bottom() <= target_card.height()
     assert window.temperature_target_plus_button.geometry().bottom() <= target_card.height()
-    assert window.temperature_plot.height() >= 340
+    assert window.temperature_plot.height() >= 300
     assert not hasattr(window, "temperature_mode")
     assert not hasattr(window, "temperature_sensor")
     assert not hasattr(window, "temperature_fault")
@@ -1504,7 +1502,6 @@ def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
         "ACQUISITION",
         "TEST PHOTO",
         "START TIMELAPSE",
-        "STOP",
         "STOP TIMELAPSE",
         "TEST CAPTURE",
         "START LIVE",
@@ -2134,14 +2131,13 @@ def test_camera_page_contains_live_controls_and_full_preview() -> None:
 
     buttons = window.camera_page.findChildren(QPushButton)
 
-    assert window.camera_back_button in buttons
     assert window.camera_start_live_button in buttons
     assert window.camera_stop_live_button in buttons
-    assert window.camera_back_button.text() == "BACK"
     assert window.camera_start_live_button.text() == "START LIVE"
     assert window.camera_stop_live_button.text() == "STOP LIVE"
     assert window.camera_preview.objectName() == "cameraFullPreview"
-    assert window.camera_preview.height() >= 580
+    assert window.camera_preview.height() >= 500
+    assert window.camera_preview.geometry().bottom() <= window.camera_page.height()
     assert round(window.camera_preview.width() / window.camera_preview.height(), 2) == round(4 / 3, 2)
     assert not hasattr(window, "camera_status")
 
@@ -2170,7 +2166,11 @@ def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
     ):
         assert label.text() == "--.- °C"
     assert window.home_thermo_label.text() == "Thermocouple Unknown"
-    assert window.home_thermo_dot.objectName() == "statusDotError"
+    # Unknown is grey: the red alarm bar already reports the lost link.
+    assert window.home_thermo_dot.objectName() == "statusDotOff"
+    assert window.home_temp_value.objectName() == "temperatureValueStale"
+    assert window.alarm_bar.objectName() == "alarmBarAlarm"
+    assert window.alarm_title.text() == "ESP32 not connected"
     window.close()
 
 

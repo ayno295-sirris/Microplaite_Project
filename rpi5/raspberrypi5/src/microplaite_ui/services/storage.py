@@ -118,7 +118,7 @@ def usb_storage_path() -> Path | None:
         )
         devices = json.loads(result.stdout)["blockdevices"]
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise OSError("Détection des clés USB indisponible.") from exc
+        raise OSError("USB key detection unavailable.") from exc
 
     mounts = (
         path for path in _usb_mountpoints(devices)

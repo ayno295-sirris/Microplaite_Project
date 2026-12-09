@@ -850,7 +850,7 @@ class AppController:
         try:
             path = self._status_logger.start()
         except OSError as exc:
-            self.logging_error = f"Enregistrement impossible. {exc}"
+            self.logging_error = f"Logging failed. {exc}"
             LOGGER.warning("CSV logging could not start: %s", exc)
             self.logs.append(self.logging_error)
             return None
