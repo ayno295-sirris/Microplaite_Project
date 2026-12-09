@@ -124,6 +124,8 @@ class BootContract(unittest.TestCase):
         self.assertLess(mode, begin.index("delay(MAX31856_FIRST_CONVERSION_MS);"))
         self.assertLess(begin.index("delay(MAX31856_FIRST_CONVERSION_MS);"), begin.index("_available = true;"))
         self.assertLess(self.boot.index("_temperature.begin();"), self.boot.index("startLoopWatchdog();"))
+        self.assertLess(self.boot.index("Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);"),
+                        self.boot.index("Serial.begin(SERIAL_BAUD);"))
 
 
 if __name__ == "__main__":

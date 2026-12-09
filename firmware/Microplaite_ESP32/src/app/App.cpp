@@ -23,6 +23,9 @@ void App::begin()
     _neopixelService.begin();
     _pump.begin();
     _pump.stop(_state); // Bounded existing WJ/RJ sequence; readback qualifies STOP.
+    // Without a TX buffer, print() blocks until the 128-byte UART FIFO drains: a STATUS
+    // reply held loop() ~60 ms at 115200 baud and stretched the heater pulses.
+    Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);
     Serial.begin(SERIAL_BAUD);
     if (THERMAL_TEST_MODE) {
         Serial.print("WARNING THERMAL_TEST_MODE MAX_TARGET ");
