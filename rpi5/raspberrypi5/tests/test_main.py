@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ from microplaite_ui.config import DEFAULT_TARGET_C, SCREEN_HEIGHT, SCREEN_WIDTH
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import (
     TEMP_HISTORY_MAXLEN,
+    TREND_PERIOD_S,
     AppState,
     derive_system_status,
 )
@@ -1467,7 +1469,8 @@ def test_thermal_detail_layout_starts_high_and_fits_screen() -> None:
     assert window.thermal_start_button.isVisible()
     assert window.thermal_graph_card.width() >= 740
     assert window.thermal_graph_card.height() >= 260
-    assert window.thermal_plot.height() >= 220
+    assert window.thermal_plot.height() >= 200
+    assert window.thermal_heater_plot.height() >= 80
     page_text = "\n".join(label.text() for label in window.thermal_page.findChildren(QLabel))
     assert "Read-only tuning values" not in page_text
 
@@ -2349,4 +2352,66 @@ def test_overview_chips_follow_pid_and_thermocouple_state() -> None:
     assert window.home_thermo_label.text() == "Thermocouple Invalid"
     assert window.home_thermo_label.objectName() == "chipAlarm"
     assert window.home_pump_status.objectName() == "chipNeutral"
+    window.close()
+
+
+def test_trend_series_breaks_the_line_over_a_gap_and_keeps_the_range() -> None:
+    samples = [(t, 41.0, 30.0) for t in (0.0, 2.0, 4.0, 40.0, 42.0)]
+
+    xs, temps, heater = main_window_module._trend_series(samples, now=42.0, span_s=40.0)
+
+    # The sample at 0 s is older than the range; the 4 s -> 40 s hole gets NaN edges.
+    assert xs[0] == (2.0 - 42.0) / 60
+    assert xs[-1] == 0.0
+    assert [math.isnan(temp) for temp in temps] == [False, False, True, True, False, False]
+    assert heater == [30.0, 30.0, 0.0, 0.0, 30.0, 30.0]
+
+
+def test_trend_series_averages_a_full_day_down_to_the_point_limit() -> None:
+    period = TREND_PERIOD_S
+    samples = [(index * period, 40.0 + index % 2, 50.0) for index in range(int(24 * 3600 / period))]
+    now = samples[-1][0]
+
+    xs, temps, heater = main_window_module._trend_series(samples, now, 24 * 3600)
+
+    assert len(xs) <= main_window_module.TREND_MAX_POINTS
+    assert all(40.0 <= temp <= 41.0 for temp in temps)
+    assert set(heater) == {50.0}
+
+
+def test_trend_series_does_not_see_gaps_in_slightly_late_samples() -> None:
+    samples = [(index * 2.2, 41.0, 30.0) for index in range(int(24 * 3600 / 2.2))]
+
+    _, temps, _ = main_window_module._trend_series(samples, samples[-1][0], 24 * 3600)
+
+    assert not any(math.isnan(temp) for temp in temps)
+
+
+def test_thermal_trend_range_buttons_switch_the_graph() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    now = time.monotonic()
+    controller.state.trend_history.clear()
+    controller.state.trend_history.extend(
+        (now - age_s, 41.0, 35.0) for age_s in range(2 * 3600, -1, -2)
+    )
+    window.pages.setCurrentIndex(window.PAGE_THERMAL)
+    window._render()
+    app.processEvents()
+
+    assert window.thermal_trend_caption.text().endswith("LAST 5 MIN")
+    assert window.thermal_range_buttons[300].objectName() == "tabButtonActive"
+    assert len(window.thermal_curve.xData) <= 152
+    assert window.thermal_trend_since.text() == ""
+
+    window.thermal_range_buttons[24 * 3600].click()
+    window._render()
+
+    assert window.thermal_trend_caption.text().endswith("LAST 24 H")
+    assert window.thermal_range_buttons[300].objectName() == "tabButton"
+    assert window.thermal_curve.xData[0] <= -119
+    assert window.thermal_heater_curve.yData[-1] == 35.0
+    assert window.thermal_trend_since.text().startswith("Data since ")
     window.close()
