@@ -8,6 +8,11 @@ alarm and for STOP.
 CHECKBOX_INDICATOR_SIZE_PX = 28
 
 QSS = """
+/* Every widget names the family: a re-polished widget otherwise falls back to the default font. */
+QWidget {
+    font-family: Inter;
+}
+
 QMainWindow,
 QWidget#appShell,
 QWidget#appRoot,
@@ -45,6 +50,8 @@ QLabel#clockLabel {
 QLabel#portLabel,
 QLabel#recipes_port_label,
 QLabel#caption,
+QLabel#recipe_selection_caption,
+QLabel#recipe_preview_caption,
 QLabel#smallText,
 QLabel#recipe_name_caption,
 QLabel#recipe_step_caption,
@@ -59,15 +66,15 @@ QLabel#recipes_port_label {
     font-size: 13px;
 }
 
-QLabel#caption {
+QLabel#caption,
+QLabel#recipe_selection_caption,
+QLabel#recipe_preview_caption {
     font-size: 13px;
     font-weight: 700;
     letter-spacing: 1px;
 }
 
-QLabel#captionLarge,
-QLabel#recipe_selection_caption,
-QLabel#recipe_preview_caption {
+QLabel#captionLarge {
     color: #4a5563;
     font-size: 18px;
     font-weight: 700;

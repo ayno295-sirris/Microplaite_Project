@@ -10,6 +10,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from microplaite_ui.config import DEFAULT_TARGET_C
 
 TEMP_HISTORY_MAXLEN = 1500
+TREND_PERIOD_S = 2.0
+TREND_MAXLEN = int(24 * 3600 / TREND_PERIOD_S)
 PUMP_MAX_RPM = 100.0
 
 
@@ -57,6 +59,11 @@ class ThermalState:
     error_latched: bool | None = None
     temp_history: deque[tuple[int, float]] = field(
         default_factory=lambda: deque(maxlen=TEMP_HISTORY_MAXLEN)
+    )
+    # (Pi monotonic s, temperature °C, heater output %), one sample per TREND_PERIOD_S over 24 h.
+    # Pi time keeps the trend continuous across ESP32 restarts; it is lost when the app restarts.
+    trend_history: deque[tuple[float, float, float]] = field(
+        default_factory=lambda: deque(maxlen=TREND_MAXLEN)
     )
 
 
@@ -346,6 +353,10 @@ class AppState:
     @property
     def temp_history(self) -> deque[tuple[int, float]]:
         return self.thermal.temp_history
+
+    @property
+    def trend_history(self) -> deque[tuple[float, float, float]]:
+        return self.thermal.trend_history
 
     @property
     def pump_running(self) -> bool:
