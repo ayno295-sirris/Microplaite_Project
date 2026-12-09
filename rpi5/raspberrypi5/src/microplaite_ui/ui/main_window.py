@@ -73,7 +73,7 @@ from microplaite_ui.services.storage import (
 )
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.fonts import load_fonts
-from microplaite_ui.ui.icons import ICON_SIZE_PX, nav_icon
+from microplaite_ui.ui.icons import ICON_SIZE_PX, line_pixmap, nav_icon
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
@@ -81,6 +81,9 @@ LOGGER = logging.getLogger(__name__)
 # The ESP32 session is LOST when the GUI consumes no STATUS for 2 s. A late UI tick
 # is logged so a freeze can be traced to what the operator was doing.
 GUI_STALL_WARNING_S = 1.0
+ALARM_ICON_SIZE_PX = 28
+# Icon and stroke colour per alarm bar level, matching the bar text colour.
+ALARM_ICONS = {"None": ("Ok", "#4a5563"), "Warning": ("Alert", "#7a4500"), "Alarm": ("Alert", "#ffffff")}
 
 
 class ClickableCard(QFrame):
@@ -401,7 +404,7 @@ class MainWindow(QMainWindow):
 
         status = QLabel("DISCONNECTED")
         status.setObjectName("statusPillIdle")
-        status.setFixedWidth(170)
+        status.setFixedWidth(220)  # fits "ESP32 DISCONNECTED"
         self._status_pills.append(status)
         self.logging_chip = QLabel("CSV off")
         self.logging_chip.setObjectName("chipNeutral")
@@ -426,6 +429,10 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(bar)
         row.setContentsMargins(16, 4, 16, 4)
         row.setSpacing(12)
+        self.alarm_icon = QLabel()
+        self.alarm_icon.setFixedSize(ALARM_ICON_SIZE_PX, ALARM_ICON_SIZE_PX)
+        self.alarm_icon.setPixmap(line_pixmap(*ALARM_ICONS["None"], ALARM_ICON_SIZE_PX))
+        row.addWidget(self.alarm_icon)
         text = QVBoxLayout()
         text.setSpacing(0)
         self.alarm_title = QLabel("No active alarm")
@@ -516,13 +523,20 @@ class MainWindow(QMainWindow):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        top.addWidget(self._caption("THERMAL CONTROL"))
-        top.addStretch()
-        self.home_thermo_dot = self._status_dot()
-        self.home_thermo_label = self._small_text("Thermocouple --")
-        top.addWidget(self.home_thermo_dot)
-        top.addWidget(self.home_thermo_label)
-        top.addSpacing(8)
+        heading = QVBoxLayout()
+        heading.setSpacing(6)
+        heading.addWidget(self._caption("THERMAL CONTROL"))
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.home_pid_chip = QLabel("PID off")
+        self.home_pid_chip.setObjectName("chipNeutral")
+        self.home_thermo_label = QLabel("Thermocouple --")
+        self.home_thermo_label.setObjectName("chipNeutral")
+        chips.addWidget(self.home_pid_chip)
+        chips.addWidget(self.home_thermo_label)
+        chips.addStretch()
+        heading.addLayout(chips)
+        top.addLayout(heading, 1)
         self.start_button = self._button("START", "primaryButton", 200, 48)
         self.start_button.clicked.connect(self._toggle_pid)
         top.addWidget(self.start_button)
@@ -537,6 +551,10 @@ class MainWindow(QMainWindow):
         self.home_temp_value.setObjectName("temperatureValue")
         self.home_temp_value.setMinimumWidth(340)
         measured.addWidget(self.home_temp_value)
+        # Shown only while the reading is stale, so the operator keeps the last known value.
+        self.home_last_temp = self._small_text("")
+        self.home_last_temp.setVisible(False)
+        measured.addWidget(self.home_last_temp)
         measured.addStretch()
         values.addLayout(measured)
 
@@ -590,14 +608,9 @@ class MainWindow(QMainWindow):
     def _home_pump_card(self) -> ClickableCard:
         card, box = self._home_side_card("pumpCard", "PUMP", 166)
         card.clicked.connect(self.show_pump_page)
-        status = QHBoxLayout()
-        status.setSpacing(6)
-        self.home_pump_dot = self._status_dot()
-        self.home_pump_status = self._small_text("Stopped")
-        status.addWidget(self.home_pump_dot)
-        status.addWidget(self.home_pump_status)
-        status.addStretch()
-        box.addLayout(status)
+        self.home_pump_status = QLabel("Stopped")
+        self.home_pump_status.setObjectName("chipNeutral")
+        box.addWidget(self.home_pump_status, 0, Qt.AlignmentFlag.AlignLeft)
         box.addStretch()
         self.home_pump_rpm = QLabel("0 RPM")
         self.home_pump_rpm.setObjectName("metricValue")
@@ -607,14 +620,9 @@ class MainWindow(QMainWindow):
     def _home_timelapse_card(self) -> ClickableCard:
         card, box = self._home_side_card("timelapseCard", "TIMELAPSE", 166)
         card.clicked.connect(self.show_timelapse_page)
-        status = QHBoxLayout()
-        status.setSpacing(6)
-        self.home_timelapse_dot = self._status_dot()
-        self.home_timelapse_status = self._small_text("Stopped")
-        status.addWidget(self.home_timelapse_dot)
-        status.addWidget(self.home_timelapse_status)
-        status.addStretch()
-        box.addLayout(status)
+        self.home_timelapse_status = QLabel("Stopped")
+        self.home_timelapse_status.setObjectName("chipNeutral")
+        box.addWidget(self.home_timelapse_status, 0, Qt.AlignmentFlag.AlignLeft)
         box.addStretch()
         self.home_timelapse_count = QLabel("0")
         self.home_timelapse_count.setObjectName("metricValue")
@@ -2652,18 +2660,22 @@ class MainWindow(QMainWindow):
             for label in (self.alarm_title, self.alarm_detail):
                 label.style().unpolish(label)
                 label.style().polish(label)
+            self.alarm_icon.setPixmap(line_pixmap(*ALARM_ICONS[level], ALARM_ICON_SIZE_PX))
         self.alarm_title.setText(title)
         self.alarm_detail.setText(detail)
         self.alarm_detail.setVisible(bool(detail))
         self.alarm_bar.setToolTip("\n".join(alarms))
         self.clear_button.setVisible(clear_visible)
 
-    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
-        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+    def _link_up(self, state: AppState) -> bool:
         requires_session = bool(
             getattr(self.controller.client, "requires_active_session", False)
         )
-        if state.connected and (not requires_session or state.session_state == "READY"):
+        return state.connected and (not requires_session or state.session_state == "READY")
+
+    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
+        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+        if self._link_up(state):
             return state.temp_c, state.sensor_valid
         return None, None
 
@@ -2676,11 +2688,28 @@ class MainWindow(QMainWindow):
         self._set_object_name(
             self.home_temp_value, "temperatureValue" if temp_c is not None else "temperatureValueStale"
         )
-        self._set_dot(self.home_thermo_dot, bool(sensor_valid), alarm=sensor_valid is False)
+        history = state.temp_history
+        self.home_last_temp.setVisible(temp_c is None and bool(history))
+        if history:
+            self.home_last_temp.setText(f"Last value {_temp(history[-1][1])}")
+        pid_running = state.mode == "PID"
+        if not self._link_up(state):
+            pid_text = "PID unknown"
+        else:
+            pid_text = "PID running" if pid_running else "PID off"
+        self.home_pid_chip.setText(pid_text)
+        self._set_object_name(self.home_pid_chip, "chipOk" if pid_text == "PID running" else "chipNeutral")
         self.home_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
+        self._set_object_name(self.home_thermo_label, "chipAlarm" if sensor_valid is False else "chipNeutral")
         pump_status = _pump_status(state)
-        self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
+        if state.pump.readback is True and state.pump.running:
+            pump_chip = "chipOk"
+        elif pump_status == "Unconfirmed":
+            pump_chip = "chipWarning"
+        else:
+            pump_chip = "chipNeutral"
+        self._set_object_name(self.home_pump_status, pump_chip)
         self.home_pump_rpm.setText(
             _reported_rpm(state) if state.pump.readback is True else "-- RPM"
         )
@@ -2809,9 +2838,13 @@ class MainWindow(QMainWindow):
             status = "capture in progress"
         elif live_active and not snap.running:
             status = "live video active"
-        self._set_dot(self.home_timelapse_dot, snap.running or live_active)
         home_status = "Running" if snap.running else ("Live" if live_active else "Stopped")
         self.home_timelapse_status.setText("Storage error" if snap.storage_error else home_status)
+        if snap.storage_error:
+            timelapse_chip = "chipWarning"
+        else:
+            timelapse_chip = "chipOk" if snap.running or live_active else "chipNeutral"
+        self._set_object_name(self.home_timelapse_status, timelapse_chip)
         self.home_timelapse_count.setText(str(snap.frames_captured))
         self.timelapse_path.setText(f"Path: {snap.storage_path}")
         self.timelapse_status.setText(status.title())

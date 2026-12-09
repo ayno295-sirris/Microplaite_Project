@@ -8,6 +8,11 @@ alarm and for STOP.
 CHECKBOX_INDICATOR_SIZE_PX = 28
 
 QSS = """
+/* Every widget names the family: a re-polished widget otherwise falls back to the default font. */
+QWidget {
+    font-family: Inter;
+}
+
 QMainWindow,
 QWidget#appShell,
 QWidget#appRoot,

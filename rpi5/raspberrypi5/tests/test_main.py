@@ -1480,8 +1480,14 @@ def test_status_pills_are_compact() -> None:
     app.processEvents()
 
     for pill in window._status_pills:
-        assert pill.width() <= 180
+        assert pill.width() <= 230
         assert pill.height() <= 50
+    # The longest state still fits in the top bar pill.
+    top_bar_pill = window._status_pills[0]
+    top_bar_pill.setText("ESP32 DISCONNECTED")
+    top_bar_pill.setObjectName("statusPillDisconnected")
+    top_bar_pill.style().polish(top_bar_pill)
+    assert top_bar_pill.sizeHint().width() <= top_bar_pill.width()
 
 
 def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
@@ -2217,7 +2223,7 @@ def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
         assert label.text() == "--.- °C"
     assert window.home_thermo_label.text() == "Thermocouple Unknown"
     # Unknown is grey: the red alarm bar already reports the lost link.
-    assert window.home_thermo_dot.objectName() == "statusDotOff"
+    assert window.home_thermo_label.objectName() == "chipNeutral"
     assert window.home_temp_value.objectName() == "temperatureValueStale"
     assert window.alarm_bar.objectName() == "alarmBarAlarm"
     assert window.alarm_title.text() == "ESP32 not connected"
@@ -2286,6 +2292,10 @@ def test_window_uses_the_bundled_inter_font() -> None:
     window.timer.stop()
 
     assert QFontInfo(window.pump_target_rpm.font()).family() == "Inter"
+    # A style change re-polishes the widget; it must keep the bundled font.
+    window.show_pump_page()
+    window.show_home_page()
+    assert QFontInfo(window._nav_buttons[0][0].font()).family() == "Inter"
     window.close()
 
 
@@ -2300,4 +2310,43 @@ def test_active_nav_button_gets_the_light_icon() -> None:
         dark, light = window._nav_icons[button]
         expected = light if MainWindow.PAGE_PUMP in pages else dark
         assert button.icon().cacheKey() == expected.cacheKey()
+    window.close()
+
+
+def test_overview_keeps_the_last_valid_temperature_while_the_link_is_down() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.temp_c = 41.09
+    controller.state.temp_history.append((1000, 41.09))
+    window._render()
+    assert window.home_last_temp.isHidden()
+
+    controller.state.connected = False
+    window._render()
+
+    assert window.home_temp_value.text() == "--.- °C"
+    assert not window.home_last_temp.isHidden()
+    assert window.home_last_temp.text() == "Last value 41.09 °C"
+    assert window.home_pid_chip.text() == "PID unknown"
+    window.close()
+
+
+def test_overview_chips_follow_pid_and_thermocouple_state() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.mode = "PID"
+    controller.state.sensor_valid = False
+    window._render()
+
+    assert window.home_pid_chip.text() == "PID running"
+    assert window.home_pid_chip.objectName() == "chipOk"
+    assert window.home_thermo_label.text() == "Thermocouple Invalid"
+    assert window.home_thermo_label.objectName() == "chipAlarm"
+    assert window.home_pump_status.objectName() == "chipNeutral"
     window.close()
