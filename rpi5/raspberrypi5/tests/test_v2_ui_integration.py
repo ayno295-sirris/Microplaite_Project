@@ -2179,3 +2179,26 @@ def test_esp32_restart_seen_after_reconnect_raises_an_alarm_until_cleared() -> N
     assert "(uptime 5000 s -> 4 s)" in alarm
     controller.clear_error()
     assert not any(alarm.startswith("ESP32 restarted") for alarm in controller.alarms)
+
+
+def test_v2_status_adds_one_trend_sample_per_period_with_heater_output() -> None:
+    controller, client, _ = _ready_controller()
+    controller.state.trend_history.clear()
+    client.status_value = _status(temp_c=40.5, heater_output_percent=33.0)
+    controller.refresh_status()
+    client.status_value = _status(temp_c=40.7, heater_output_percent=34.0)
+    controller.refresh_status()
+
+    [(time_s, temp_c, heater)] = controller.state.trend_history
+    assert time_s <= time.monotonic()
+    assert (temp_c, heater) == (40.5, 33.0)
+
+
+def test_v2_status_does_not_add_invalid_temperature_to_trend() -> None:
+    controller, client, _ = _ready_controller()
+    controller.state.trend_history.clear()
+    client.status_value = _status(temp_c=25.25, temperature_valid=False)
+
+    controller.refresh_status()
+
+    assert list(controller.state.trend_history) == []
