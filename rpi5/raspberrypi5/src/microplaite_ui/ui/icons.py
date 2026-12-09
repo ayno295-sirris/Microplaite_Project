@@ -1,4 +1,4 @@
-"""Navigation icons drawn with QPainter on a 24-unit grid (QtSvg is not installed on the Pi)."""
+"""Line icons drawn with QPainter on a 24-unit grid (QtSvg is not installed on the Pi)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,15 @@ SCALE = 2  # draw at 2x so the strokes stay sharp
 
 
 def nav_icon(name: str, color: str) -> QIcon:
-    pixmap = QPixmap(ICON_SIZE_PX * SCALE, ICON_SIZE_PX * SCALE)
+    return QIcon(line_pixmap(name, color))
+
+
+def line_pixmap(name: str, color: str, size_px: int = ICON_SIZE_PX) -> QPixmap:
+    pixmap = QPixmap(size_px * SCALE, size_px * SCALE)
     pixmap.fill(Qt.GlobalColor.transparent)
     pixmap.setDevicePixelRatio(SCALE)
     painter = QPainter(pixmap)
+    painter.scale(size_px / ICON_SIZE_PX, size_px / ICON_SIZE_PX)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     pen = QPen(QColor(color), 2)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -21,7 +26,7 @@ def nav_icon(name: str, color: str) -> QIcon:
     painter.setPen(pen)
     painter.drawPath(_PATHS[name]())
     painter.end()
-    return QIcon(pixmap)
+    return pixmap
 
 
 def _overview() -> QPainterPath:
@@ -77,7 +82,30 @@ def _recipes() -> QPainterPath:
     return path
 
 
+def _alert() -> QPainterPath:
+    path = QPainterPath(QPointF(12, 4))
+    path.lineTo(2.5, 20)
+    path.lineTo(21.5, 20)
+    path.closeSubpath()
+    path.moveTo(12, 10)
+    path.lineTo(12, 14)
+    path.moveTo(12, 17)
+    path.lineTo(12.01, 17)
+    return path
+
+
+def _ok() -> QPainterPath:
+    path = QPainterPath()
+    path.addEllipse(QPointF(12, 12), 8, 8)
+    path.moveTo(8.5, 12.5)
+    path.lineTo(11, 15)
+    path.lineTo(15.5, 10)
+    return path
+
+
 _PATHS = {
+    "Alert": _alert,
+    "Ok": _ok,
     "Overview": _overview,
     "Thermal": _thermal,
     "Pump": _pump,
