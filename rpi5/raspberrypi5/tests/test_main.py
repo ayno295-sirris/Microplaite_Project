@@ -1977,6 +1977,46 @@ def test_pump_page_controls_update_local_state_and_home_card() -> None:
     assert client.commands == ["PUMP_START 75.0", "PUMP_STATUS"]
 
 
+def test_stopped_pump_shows_zero_rpm_although_the_drive_reports_its_speed_setting() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+    pump = window.controller.state.pump
+    pump.readback = True
+    pump.running = False
+    pump.actual_rpm = 0.1
+
+    window._render()
+
+    assert window.home_pump_status.text() == "Stopped"
+    assert window.home_pump_rpm.text() == "0 RPM"
+    assert window.pump_actual_rpm.text() == "0 RPM"
+
+    pump.running = True
+    pump.actual_rpm = 3.0
+    window._render()
+
+    assert window.home_pump_rpm.text() == "3 RPM"
+    window.close()
+
+
+def test_home_trend_keeps_the_setpoint_line_in_view() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.temp_history.clear()
+    for index in range(50):
+        controller.state.temp_history.append((index * 200, 26.6))
+
+    window._render()
+
+    low, high = window.home_temp_plot.getPlotItem().viewRange()[1]
+    assert low <= 26.6 <= high
+    assert low <= window._display_target_c() <= high
+    window.close()
+
+
 def test_pump_page_large_step_buttons_use_fine_steps_below_10_rpm() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(AppController(FakeEsp32Client()))

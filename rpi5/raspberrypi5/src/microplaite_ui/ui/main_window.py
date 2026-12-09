@@ -2565,7 +2565,7 @@ class MainWindow(QMainWindow):
         self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
         self.home_pump_rpm.setText(
-            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "-- RPM"
+            _reported_rpm(state) if state.pump.readback is True else "-- RPM"
         )
         if self.controller.logging_active:
             path = self.controller.logging_path
@@ -2636,7 +2636,7 @@ class MainWindow(QMainWindow):
         self._set_dot(self.pump_dot, state.pump.readback is True and state.pump.running)
         self.pump_status.setText(pump_status)
         self.pump_actual_rpm.setText(
-            _rpm(state.pump.actual_rpm) if state.pump.readback is True else "Unconfirmed"
+            _reported_rpm(state) if state.pump.readback is True else "Unconfirmed"
         )
         self.pump_target_rpm.setText(_signed_rpm(state.pump.target_rpm))
         self.pump_slider.blockSignals(True)
@@ -2828,8 +2828,9 @@ class MainWindow(QMainWindow):
             if xs:
                 plot.setXRange(max(0, xs[-1] - 300), max(10, xs[-1]), padding=0)
         if ys:
-            home_low = min(ys)
-            home_high = max(ys)
+            # The setpoint line stays in view, also while heating up from room temperature.
+            home_low = min(ys + [target_c])
+            home_high = max(ys + [target_c])
             if home_high - home_low < 1.0:
                 middle = (home_low + home_high) / 2
                 home_low, home_high = middle - 0.5, middle + 0.5
@@ -2879,6 +2880,12 @@ def _rpm_value(value: float) -> str:
 
 def _rpm(value: float) -> str:
     return f"{_rpm_value(value)} RPM"
+
+
+def _reported_rpm(state: AppState) -> str:
+    # The Longer status frame carries the drive's stored speed setting even when
+    # the pump is stopped (0.1 RPM after a stop): only a running pump turns.
+    return _rpm(state.pump.actual_rpm) if state.pump.running else "0 RPM"
 
 
 def _signed_rpm(value: float) -> str:
