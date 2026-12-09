@@ -1988,13 +1988,16 @@ def test_link_alarm_is_shown_until_the_operator_restarts_the_heater() -> None:
     window._render()
     app.processEvents()
 
-    assert "ESP32 link lost at" in window.bottom_status.text()
-    assert "restored at" in window.bottom_status.text()
+    assert window.alarm_bar.objectName() == "alarmBarWarning"
+    assert "ESP32 link lost at" in window.alarm_title.text()
+    assert "restored at" in window.alarm_title.text()
+    assert window.clear_button.isVisibleTo(window)
 
     controller.start_pid()
     window._render()
 
-    assert "ESP32 link lost" not in window.bottom_status.text()
+    assert "ESP32 link lost" not in window.alarm_title.text()
+    assert window.alarm_bar.objectName() == "alarmBarNone"
 
 
 def test_restart_after_unclean_stop_resumes_csv_and_raises_an_alarm(tmp_path) -> None:

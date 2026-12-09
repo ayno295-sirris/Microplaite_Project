@@ -25,7 +25,7 @@ USB_LOG_DIRECTORY = Path("Microplaite") / "logs"
 WRITE_QUEUE_ROWS = 600
 # stop() runs on the GUI thread: wait less than the 2 s supervision window.
 STOP_JOIN_TIMEOUT_S = 1.0
-USB_MISSING_MESSAGE = "Pas de clé USB détectée."
+USB_MISSING_MESSAGE = "No USB key detected."
 CSV_COLUMNS = (
     "timestamp_iso",
     "rpi_monotonic_ms",
@@ -134,10 +134,10 @@ class StatusCsvLogger:
             log_dir = mounted_root / USB_LOG_DIRECTORY
             for directory in (log_dir.parent, log_dir):
                 if directory.is_symlink():
-                    raise OSError("Le dossier des logs USB est un lien symbolique.")
+                    raise OSError("The USB log folder is a symbolic link.")
                 directory.mkdir(exist_ok=True)
                 if directory.stat().st_dev != os.fstat(mount_fd).st_dev:
-                    raise OSError("Le dossier des logs est sur un autre support.")
+                    raise OSError("The log folder is on another drive.")
             return self._start_in(log_dir, mount / USB_LOG_DIRECTORY)
         finally:
             os.close(mount_fd)
