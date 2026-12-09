@@ -12,7 +12,18 @@ from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QImageReader,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTextCursor,
+    QTextFormat,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -32,6 +43,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -61,6 +73,7 @@ from microplaite_ui.services.storage import (
 )
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.fonts import load_fonts
+from microplaite_ui.ui.icons import ICON_SIZE_PX, nav_icon
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
@@ -255,6 +268,7 @@ class MainWindow(QMainWindow):
         self._recipe_store = recipe_store or RecipeStore()
         self._selected_recipe: RecipeDefinition | None = None
         self._show_recipe_progress = False
+        self._highlighted_recipe_step = 0
         self._loading_preferences = False
         self._port_labels: list[QLabel] = []
         self._status_pills: list[QLabel] = []
@@ -443,9 +457,14 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(16, 6, 16, 10)
         row.setSpacing(8)
         self._nav_buttons: list[tuple[QPushButton, tuple[int, ...]]] = []
+        self._nav_icons: dict[QPushButton, tuple[QIcon, QIcon]] = {}
         for label, pages in self.NAV_ITEMS:
             button = QPushButton(label)
             button.setObjectName("navButton")
+            # Dark icon on the white button, white icon on the active dark button.
+            self._nav_icons[button] = (nav_icon(label, "#1f2a37"), nav_icon(label, "#ffffff"))
+            button.setIcon(self._nav_icons[button][0])
+            button.setIconSize(QSize(ICON_SIZE_PX, ICON_SIZE_PX))
             button.setFixedHeight(56)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.clicked.connect(lambda _checked=False, page=pages[0]: self.pages.setCurrentIndex(page))
@@ -457,7 +476,9 @@ class MainWindow(QMainWindow):
     def _page_changed(self, index: int) -> None:
         self.page_name_label.setText(self.PAGE_NAMES.get(index, ""))
         for button, pages in self._nav_buttons:
-            self._set_object_name(button, "navButtonActive" if index in pages else "navButton")
+            active = index in pages
+            self._set_object_name(button, "navButtonActive" if active else "navButton")
+            button.setIcon(self._nav_icons[button][1 if active else 0])
 
     def _build_home_page(self) -> QWidget:
         root, layout = self._page_root()
@@ -721,6 +742,7 @@ class MainWindow(QMainWindow):
         self.recipe_start_button = form.recipe_start_button
         self.recipe_stop_button = form.recipe_stop_button
         self.recipe_preview = form.recipe_preview
+        self.recipe_name_label.setWordWrap(True)
         QScroller.grabGesture(
             self.recipe_preview.viewport(), QScroller.ScrollerGestureType.TouchGesture
         )
@@ -746,6 +768,7 @@ class MainWindow(QMainWindow):
     def _select_recipe(self, index: int) -> None:
         self._selected_recipe = None
         self._show_recipe_progress = False
+        self._highlighted_recipe_step = -1
         self.recipe_preview.clear()
         self.recipe_step_label.setText("-")
         self.recipe_progress_label.setText("step 0 / 0")
@@ -1349,45 +1372,46 @@ class MainWindow(QMainWindow):
         body = QHBoxLayout()
         body.setSpacing(12)
 
-        controls_card = self._plain_card("card", width=360, height=516)
-        controls = QVBoxLayout(controls_card)
-        controls.setContentsMargins(18, 14, 18, 14)
-        controls.setSpacing(8)
-        header = QHBoxLayout()
-        header.addWidget(self._caption("LIVE VIDEO"))
-        header.addStretch()
+        self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
+        self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
+        body.addWidget(self.camera_preview, 0, Qt.AlignTop)
+
+        column = QVBoxLayout()
+        column.setSpacing(12)
+
+        live_card, live_box = self._camera_card("LIVE VIDEO")
         self.camera_preview_badge = QLabel("No image")
         self.camera_preview_badge.setObjectName("previewBadge")
-        header.addWidget(self.camera_preview_badge)
-        controls.addLayout(header)
+        live_box.itemAt(0).layout().addWidget(self.camera_preview_badge)
         live = QHBoxLayout()
         live.setSpacing(8)
-        self.camera_start_live_button = self._button("START LIVE", "okButton", 158, 52)
-        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 158, 52)
+        self.camera_start_live_button = self._button("START LIVE", "okButton", 180, 56)
+        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 180, 56)
         self.camera_start_live_button.clicked.connect(self._start_live_video)
         self.camera_stop_live_button.clicked.connect(self._stop_live_video)
         live.addWidget(self.camera_start_live_button)
         live.addWidget(self.camera_stop_live_button)
-        controls.addLayout(live)
-
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("ZOOM"))
+        live.addStretch()
+        live_box.addLayout(live)
         zoom = QHBoxLayout()
         zoom.setSpacing(8)
-        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 64, 48)
-        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 64, 48)
+        zoom.addWidget(self._small_text("Zoom"))
+        zoom.addStretch()
+        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 56, 48)
+        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 56, 48)
         self.camera_zoom_label = QLabel("100%")
         self.camera_zoom_label.setObjectName("previewBadge")
+        self.camera_zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.camera_zoom_label.setFixedWidth(72)
         self.camera_zoom_out_button.clicked.connect(self._zoom_camera_out)
         self.camera_zoom_in_button.clicked.connect(self._zoom_camera_in)
         zoom.addWidget(self.camera_zoom_out_button)
         zoom.addWidget(self.camera_zoom_label)
         zoom.addWidget(self.camera_zoom_in_button)
-        zoom.addStretch()
-        controls.addLayout(zoom)
+        live_box.addLayout(zoom)
+        column.addWidget(live_card)
 
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("VIDEO RECORDING"))
+        video_card, video_box = self._camera_card("VIDEO RECORDING")
         self.camera_record_video_check = QCheckBox("Record video")
         self.camera_record_video_check.toggled.connect(self._set_record_video_enabled)
         self.camera_video_storage_combo = self._video_storage_combo()
@@ -1396,16 +1420,19 @@ class MainWindow(QMainWindow):
         self.camera_video_status.setObjectName("tinyText")
         self.camera_video_status.setWordWrap(True)
         self.camera_video_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        controls.addWidget(self.camera_record_video_check)
-        controls.addWidget(self.camera_video_storage_combo)
-        controls.addWidget(self.camera_video_status)
+        record = QHBoxLayout()
+        record.setSpacing(12)
+        record.addWidget(self.camera_record_video_check)
+        record.addWidget(self.camera_video_storage_combo, 1)
+        video_box.addLayout(record)
+        video_box.addWidget(self.camera_video_status)
+        column.addWidget(video_card)
 
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("LIGHT (NEOPIXEL)"))
+        light_card, light_box = self._camera_card("LIGHTING (NEOPIXEL)")
         light = QHBoxLayout()
         light.setSpacing(8)
-        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 158, 48)
-        self.camera_neopixel_off_button = self._button("LED OFF", "secondaryButton", 158, 48)
+        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 180, 56)
+        self.camera_neopixel_off_button = self._button("LED OFF", "secondaryButton", 180, 56)
         self.camera_neopixel_on_button.clicked.connect(
             lambda: self._set_neopixel_enabled(True)
         )
@@ -1414,21 +1441,30 @@ class MainWindow(QMainWindow):
         )
         light.addWidget(self.camera_neopixel_on_button)
         light.addWidget(self.camera_neopixel_off_button)
-        controls.addLayout(light)
+        light.addStretch()
+        light_box.addLayout(light)
         self.camera_keep_neopixel_on_check = QCheckBox("Keep NeoPixel On")
         self.camera_keep_neopixel_on_check.toggled.connect(
             self._set_neopixel_keep_on
         )
-        controls.addWidget(self.camera_keep_neopixel_on_check)
-        controls.addStretch()
-        body.addWidget(controls_card)
-
-        self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
-        self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
-        body.addWidget(self.camera_preview, 0, Qt.AlignCenter)
-        body.addStretch()
+        light_box.addWidget(self.camera_keep_neopixel_on_check)
+        column.addWidget(light_card)
+        column.addStretch()
+        body.addLayout(column, 1)
         layout.addLayout(body)
         return root
+
+    def _camera_card(self, caption: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(20, 14, 20, 14)
+        box.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(self._caption(caption))
+        header.addStretch()
+        box.addLayout(header)
+        return card, box
 
     def _page_root(self) -> tuple[QWidget, QVBoxLayout]:
         root = QWidget()
@@ -2531,6 +2567,7 @@ class MainWindow(QMainWindow):
             self.recipe_state_label.setText(progress.state.value)
             self.recipe_error_label.setText(progress.error)
         running = progress.state is RecipeRunState.RUNNING
+        self._highlight_recipe_step(progress.step_number if self._show_recipe_progress and running else 0)
         self.recipe_combo.setEnabled(not running)
         self.recipe_start_button.setEnabled(
             self._selected_recipe is not None
@@ -2538,6 +2575,21 @@ class MainWindow(QMainWindow):
             and not running
         )
         self.recipe_stop_button.setEnabled(running)
+
+    def _highlight_recipe_step(self, step_number: int) -> None:
+        if step_number == self._highlighted_recipe_step:
+            return
+        self._highlighted_recipe_step = step_number
+        selections = []
+        block = self.recipe_preview.document().findBlockByNumber(step_number - 1)
+        if step_number > 0 and block.isValid():
+            selection = QTextEdit.ExtraSelection()
+            selection.format.setBackground(QColor("#eef3fa"))
+            selection.format.setFontWeight(QFont.Weight.Bold)
+            selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            selection.cursor = QTextCursor(block)
+            selections.append(selection)
+        self.recipe_preview.setExtraSelections(selections)
 
     def _render_header(self, state: AppState, status: str) -> None:
         port_status = state.comm_state or ("connected" if state.connected else "disconnected")

@@ -6,7 +6,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
 from PySide6.QtGui import (
     QEventPoint,
     QFontInfo,
@@ -956,6 +956,9 @@ def test_recipe_start_renders_progress_and_disables_manual_activation(
     assert window.recipe_state_label.text() == "Running"
     assert window.recipe_progress_label.text() == "step 1 / 2"
     assert window.recipe_step_label.text() == "WAIT"
+    highlighted = window.recipe_preview.extraSelections()
+    assert len(highlighted) == 1
+    assert highlighted[0].cursor.block().blockNumber() == 0
     assert window.recipe_start_button.isEnabled() is False
     for control in (
         window.start_button,
@@ -2184,6 +2187,9 @@ def test_camera_page_contains_live_controls_and_full_preview() -> None:
     assert window.camera_preview.geometry().bottom() <= window.camera_page.height()
     assert round(window.camera_preview.width() / window.camera_preview.height(), 2) == round(4 / 3, 2)
     assert not hasattr(window, "camera_status")
+    assert window.camera_preview.x() < window.camera_start_live_button.mapTo(window.camera_page, QPoint()).x()
+    for control in (window.camera_start_live_button, window.camera_neopixel_on_button, window.camera_keep_neopixel_on_check):
+        assert control.mapTo(window.camera_page, QPoint(0, control.height())).y() <= window.camera_page.height()
 
 
 def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
@@ -2280,4 +2286,18 @@ def test_window_uses_the_bundled_inter_font() -> None:
     window.timer.stop()
 
     assert QFontInfo(window.pump_target_rpm.font()).family() == "Inter"
+    window.close()
+
+
+def test_active_nav_button_gets_the_light_icon() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+
+    window.show_pump_page()
+
+    for button, pages in window._nav_buttons:
+        dark, light = window._nav_icons[button]
+        expected = light if MainWindow.PAGE_PUMP in pages else dark
+        assert button.icon().cacheKey() == expected.cacheKey()
     window.close()
