@@ -632,7 +632,6 @@ class MainWindow(QMainWindow):
         self.home_camera_badge = QLabel("No image")
         self.home_camera_badge.setObjectName("previewBadge")
         row.addWidget(self.home_camera_badge)
-        row.addWidget(self._small_text("Tap to open"))
         box.addLayout(row)
         self.home_camera_preview = self._camera_view("USB camera not connected", "cameraPreview")
         self.home_camera_preview.setFixedSize(*self.CAMERA_HOME_PREVIEW_SIZE)
