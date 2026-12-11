@@ -2387,6 +2387,35 @@ def test_trend_series_does_not_see_gaps_in_slightly_late_samples() -> None:
     assert not any(math.isnan(temp) for temp in temps)
 
 
+def test_trend_series_shows_a_short_outage_inside_an_averaged_group() -> None:
+    period = TREND_PERIOD_S
+    times = [index * period for index in range(int(24 * 3600 / period))]
+    # 30 s outages: one inside the first averaged group, one in the middle of the day.
+    times = [t for t in times if not (20.0 < t < 50.0 or 43_210.0 < t < 43_240.0)]
+    samples = [(t, 41.0, 30.0) for t in times]
+
+    xs, temps, _ = main_window_module._trend_series(samples, samples[-1][0], 24 * 3600)
+
+    assert sum(math.isnan(temp) for temp in temps) == 4
+    assert len(xs) <= main_window_module.TREND_MAX_POINTS + 4
+
+
+def test_fake_client_readings_feed_the_thermal_trend() -> None:
+    client = FakeEsp32Client()
+    controller = AppController(client)
+    controller.state.trend_history.clear()
+    controller.refresh_status()
+    controller.poll_serial()
+
+    assert len(controller.state.trend_history) == 1
+
+    controller.state.trend_history.clear()
+    client.sensor_valid = False
+    controller.poll_serial()
+
+    assert list(controller.state.trend_history) == []
+
+
 def test_thermal_trend_range_buttons_switch_the_graph() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     controller = AppController(FakeEsp32Client())

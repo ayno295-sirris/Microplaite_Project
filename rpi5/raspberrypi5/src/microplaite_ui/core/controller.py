@@ -1247,6 +1247,10 @@ class AppController:
             if time_ms is None:
                 time_ms = len(self.state.temp_history) * DEFAULT_LOG_PERIOD_MS
             self.state.temp_history.append((time_ms, self.state.temp_c))
+            # Legacy and fake-client LOG lines carry the thermocouple flag that V2 STATUS
+            # sends as temperature_valid.
+            if message.fields.get("sensor_valid") is True:
+                self._add_trend_sample(float(self.state.temp_c))
         if message.is_status and self._is_v2 and self.logging_active:
             try:
                 self._status_logger.write_status(self.state)

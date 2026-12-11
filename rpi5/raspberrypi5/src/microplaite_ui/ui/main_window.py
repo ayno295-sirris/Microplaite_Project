@@ -92,6 +92,8 @@ TREND_RANGES = (
     ("24 h", 24 * 3600, 6 * 3600, "LAST 24 H"),
 )
 TREND_MAX_POINTS = 1500
+# Samples land 2.0-2.2 s apart (status poll timing); a longer spacing is a missing stretch.
+TREND_GAP_S = 3.5 * TREND_PERIOD_S
 TREND_AXIS_WIDTH_PX = 56
 
 
@@ -3138,24 +3140,27 @@ def _trend_series(
     """
     recent = [sample for sample in samples if sample[0] >= now - span_s]
     group = max(1, math.ceil(len(recent) / TREND_MAX_POINTS))
-    # Samples land 2.0-2.2 s apart (status poll timing), so the gap limit scales with the group.
-    gap_s = (1.5 * group + 2) * TREND_PERIOD_S
+    # Split at missing stretches before averaging, so a group never spans one.
+    segments: list[list[tuple[float, float, float]]] = []
+    for sample in recent:
+        if segments and sample[0] - segments[-1][-1][0] <= TREND_GAP_S:
+            segments[-1].append(sample)
+        else:
+            segments.append([sample])
     xs: list[float] = []
     temps: list[float] = []
     heater: list[float] = []
-    previous_s: float | None = None
-    for index in range(0, len(recent), group):
-        chunk = recent[index:index + group]
-        time_s = chunk[-1][0]
-        if previous_s is not None and time_s - previous_s > gap_s:
-            for edge_s in (previous_s + TREND_PERIOD_S, time_s - TREND_PERIOD_S):
+    for number, segment in enumerate(segments):
+        if number > 0:
+            for edge_s in (segments[number - 1][-1][0] + TREND_PERIOD_S, segment[0][0] - TREND_PERIOD_S):
                 xs.append((edge_s - now) / 60)
                 temps.append(math.nan)
                 heater.append(0.0)
-        xs.append((time_s - now) / 60)
-        temps.append(sum(sample[1] for sample in chunk) / len(chunk))
-        heater.append(sum(sample[2] for sample in chunk) / len(chunk))
-        previous_s = time_s
+        for index in range(0, len(segment), group):
+            chunk = segment[index:index + group]
+            xs.append((chunk[-1][0] - now) / 60)
+            temps.append(sum(sample[1] for sample in chunk) / len(chunk))
+            heater.append(sum(sample[2] for sample in chunk) / len(chunk))
     return xs, temps, heater
 
 
