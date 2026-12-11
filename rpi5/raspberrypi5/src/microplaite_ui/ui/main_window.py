@@ -57,6 +57,7 @@ from microplaite_ui.config import (
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import TREND_PERIOD_S, AppState, derive_system_status
 from microplaite_ui.services.camera_process import CameraProcess
+from microplaite_ui.services.phone_alerts import PhoneAlerts
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 from microplaite_ui.services.recipe_runner import RecipeExecutionError, RecipeRunState
 from microplaite_ui.services.recipes import (
@@ -75,6 +76,7 @@ from microplaite_ui.services.storage import (
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.fonts import load_fonts
 from microplaite_ui.ui.icons import ICON_SIZE_PX, line_pixmap, nav_icon
+from microplaite_ui.ui.screen_sleep import ScreenSleep
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
@@ -273,9 +275,15 @@ class MainWindow(QMainWindow):
         controller: AppController,
         preferences_store: PreferencesStore | None = None,
         recipe_store: RecipeStore | None = None,
+        *,
+        phone_alerts: PhoneAlerts | None = None,
+        screen_sleep: ScreenSleep | None = None,
     ) -> None:
         super().__init__()
         self.controller = controller
+        self._phone_alerts = phone_alerts
+        self._screen_sleep = screen_sleep
+        self._alerted_alarm: tuple[str, str] = ("None", "")
         self._preferences_store = preferences_store or PreferencesStore()
         preferences = self._preferences_store.load()
         self._manual_target_c = preferences.target_c
@@ -2765,6 +2773,21 @@ class MainWindow(QMainWindow):
         self.alarm_detail.setVisible(bool(detail))
         self.alarm_bar.setToolTip("\n".join(alarms))
         self.clear_button.setVisible(clear_visible)
+        self._alarm_changed(level, title, detail)
+
+    def _alarm_changed(self, level: str, title: str, detail: str) -> None:
+        """Wake the screen and alert the phone once per new alarm bar title."""
+        if self._screen_sleep is not None:
+            self._screen_sleep.keep_awake = level == "Alarm"
+        if (level, title) == self._alerted_alarm:
+            return
+        self._alerted_alarm = (level, title)
+        if level == "None":
+            return
+        if self._screen_sleep is not None:
+            self._screen_sleep.wake(title)
+        if self._phone_alerts is not None:
+            self._phone_alerts.send(level, title, detail)
 
     def _link_up(self, state: AppState) -> bool:
         requires_session = bool(
@@ -2930,6 +2953,8 @@ class MainWindow(QMainWindow):
         if (self._camera_mode == "timelapse" and self._pending_timelapse is None
                 and not snap.running and not snap.capture_in_progress):
             self._stop_camera(snap.error or "Timelapse camera stopped")
+            if snap.error and self._phone_alerts is not None:
+                self._phone_alerts.send("Warning", "Timelapse stopped", snap.error)
             snap = self.timelapse_service.snapshot(settings)
         live_active = snap.live_running and self._camera_mode == "live"
         status = "storage error" if snap.storage_error else snap.status
