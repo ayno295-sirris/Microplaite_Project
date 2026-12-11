@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import time
@@ -6,7 +7,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
 from PySide6.QtGui import (
     QEventPoint,
     QFontInfo,
@@ -22,6 +23,7 @@ from microplaite_ui.config import DEFAULT_TARGET_C, SCREEN_HEIGHT, SCREEN_WIDTH
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import (
     TEMP_HISTORY_MAXLEN,
+    TREND_PERIOD_S,
     AppState,
     derive_system_status,
 )
@@ -956,6 +958,9 @@ def test_recipe_start_renders_progress_and_disables_manual_activation(
     assert window.recipe_state_label.text() == "Running"
     assert window.recipe_progress_label.text() == "step 1 / 2"
     assert window.recipe_step_label.text() == "WAIT"
+    highlighted = window.recipe_preview.extraSelections()
+    assert len(highlighted) == 1
+    assert highlighted[0].cursor.block().blockNumber() == 0
     assert window.recipe_start_button.isEnabled() is False
     for control in (
         window.start_button,
@@ -1464,7 +1469,8 @@ def test_thermal_detail_layout_starts_high_and_fits_screen() -> None:
     assert window.thermal_start_button.isVisible()
     assert window.thermal_graph_card.width() >= 740
     assert window.thermal_graph_card.height() >= 260
-    assert window.thermal_plot.height() >= 220
+    assert window.thermal_plot.height() >= 200
+    assert window.thermal_heater_plot.height() >= 80
     page_text = "\n".join(label.text() for label in window.thermal_page.findChildren(QLabel))
     assert "Read-only tuning values" not in page_text
 
@@ -1477,8 +1483,14 @@ def test_status_pills_are_compact() -> None:
     app.processEvents()
 
     for pill in window._status_pills:
-        assert pill.width() <= 180
+        assert pill.width() <= 230
         assert pill.height() <= 50
+    # The longest state still fits in the top bar pill.
+    top_bar_pill = window._status_pills[0]
+    top_bar_pill.setText("ESP32 DISCONNECTED")
+    top_bar_pill.setObjectName("statusPillDisconnected")
+    top_bar_pill.style().polish(top_bar_pill)
+    assert top_bar_pill.sizeHint().width() <= top_bar_pill.width()
 
 
 def test_timelapse_page_replaces_neopixel_card_and_shows_controls() -> None:
@@ -2184,6 +2196,9 @@ def test_camera_page_contains_live_controls_and_full_preview() -> None:
     assert window.camera_preview.geometry().bottom() <= window.camera_page.height()
     assert round(window.camera_preview.width() / window.camera_preview.height(), 2) == round(4 / 3, 2)
     assert not hasattr(window, "camera_status")
+    assert window.camera_preview.x() < window.camera_start_live_button.mapTo(window.camera_page, QPoint()).x()
+    for control in (window.camera_start_live_button, window.camera_neopixel_on_button, window.camera_keep_neopixel_on_check):
+        assert control.mapTo(window.camera_page, QPoint(0, control.height())).y() <= window.camera_page.height()
 
 
 def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
@@ -2211,7 +2226,7 @@ def test_temperature_is_hidden_when_esp32_link_is_down(tmp_path: Path) -> None:
         assert label.text() == "--.- °C"
     assert window.home_thermo_label.text() == "Thermocouple Unknown"
     # Unknown is grey: the red alarm bar already reports the lost link.
-    assert window.home_thermo_dot.objectName() == "statusDotOff"
+    assert window.home_thermo_label.objectName() == "chipNeutral"
     assert window.home_temp_value.objectName() == "temperatureValueStale"
     assert window.alarm_bar.objectName() == "alarmBarAlarm"
     assert window.alarm_title.text() == "ESP32 not connected"
@@ -2280,4 +2295,152 @@ def test_window_uses_the_bundled_inter_font() -> None:
     window.timer.stop()
 
     assert QFontInfo(window.pump_target_rpm.font()).family() == "Inter"
+    # A style change re-polishes the widget; it must keep the bundled font.
+    window.show_pump_page()
+    window.show_home_page()
+    assert QFontInfo(window._nav_buttons[0][0].font()).family() == "Inter"
+    window.close()
+
+
+def test_active_nav_button_gets_the_light_icon() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(AppController(FakeEsp32Client()))
+    window.timer.stop()
+
+    window.show_pump_page()
+
+    for button, pages in window._nav_buttons:
+        dark, light = window._nav_icons[button]
+        expected = light if MainWindow.PAGE_PUMP in pages else dark
+        assert button.icon().cacheKey() == expected.cacheKey()
+    window.close()
+
+
+def test_overview_keeps_the_last_valid_temperature_while_the_link_is_down() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.temp_c = 41.09
+    controller.state.temp_history.append((1000, 41.09))
+    window._render()
+    assert window.home_last_temp.isHidden()
+
+    controller.state.connected = False
+    window._render()
+
+    assert window.home_temp_value.text() == "--.- °C"
+    assert not window.home_last_temp.isHidden()
+    assert window.home_last_temp.text() == "Last value 41.09 °C"
+    assert window.home_pid_chip.text() == "PID unknown"
+    window.close()
+
+
+def test_overview_chips_follow_pid_and_thermocouple_state() -> None:
+    QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.connected = True
+    controller.state.mode = "PID"
+    controller.state.sensor_valid = False
+    window._render()
+
+    assert window.home_pid_chip.text() == "PID running"
+    assert window.home_pid_chip.objectName() == "chipOk"
+    assert window.home_thermo_label.text() == "Thermocouple Invalid"
+    assert window.home_thermo_label.objectName() == "chipAlarm"
+    assert window.home_pump_status.objectName() == "chipNeutral"
+    window.close()
+
+
+def test_trend_series_breaks_the_line_over_a_gap_and_keeps_the_range() -> None:
+    samples = [(t, 41.0, 30.0) for t in (0.0, 2.0, 4.0, 40.0, 42.0)]
+
+    xs, temps, heater = main_window_module._trend_series(samples, now=42.0, span_s=40.0)
+
+    # The sample at 0 s is older than the range; the 4 s -> 40 s hole gets NaN edges.
+    assert xs[0] == (2.0 - 42.0) / 60
+    assert xs[-1] == 0.0
+    assert [math.isnan(temp) for temp in temps] == [False, False, True, True, False, False]
+    assert heater == [30.0, 30.0, 0.0, 0.0, 30.0, 30.0]
+
+
+def test_trend_series_averages_a_full_day_down_to_the_point_limit() -> None:
+    period = TREND_PERIOD_S
+    samples = [(index * period, 40.0 + index % 2, 50.0) for index in range(int(24 * 3600 / period))]
+    now = samples[-1][0]
+
+    xs, temps, heater = main_window_module._trend_series(samples, now, 24 * 3600)
+
+    assert len(xs) <= main_window_module.TREND_MAX_POINTS
+    assert all(40.0 <= temp <= 41.0 for temp in temps)
+    assert set(heater) == {50.0}
+
+
+def test_trend_series_does_not_see_gaps_in_slightly_late_samples() -> None:
+    samples = [(index * 2.2, 41.0, 30.0) for index in range(int(24 * 3600 / 2.2))]
+
+    _, temps, _ = main_window_module._trend_series(samples, samples[-1][0], 24 * 3600)
+
+    assert not any(math.isnan(temp) for temp in temps)
+
+
+def test_trend_series_shows_a_short_outage_inside_an_averaged_group() -> None:
+    period = TREND_PERIOD_S
+    times = [index * period for index in range(int(24 * 3600 / period))]
+    # 30 s outages: one inside the first averaged group, one in the middle of the day.
+    times = [t for t in times if not (20.0 < t < 50.0 or 43_210.0 < t < 43_240.0)]
+    samples = [(t, 41.0, 30.0) for t in times]
+
+    xs, temps, _ = main_window_module._trend_series(samples, samples[-1][0], 24 * 3600)
+
+    assert sum(math.isnan(temp) for temp in temps) == 4
+    assert len(xs) <= main_window_module.TREND_MAX_POINTS + 4
+
+
+def test_fake_client_readings_feed_the_thermal_trend() -> None:
+    client = FakeEsp32Client()
+    controller = AppController(client)
+    controller.state.trend_history.clear()
+    controller.refresh_status()
+    controller.poll_serial()
+
+    assert len(controller.state.trend_history) == 1
+
+    controller.state.trend_history.clear()
+    client.sensor_valid = False
+    controller.poll_serial()
+
+    assert list(controller.state.trend_history) == []
+
+
+def test_thermal_trend_range_buttons_switch_the_graph() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    controller = AppController(FakeEsp32Client())
+    window = MainWindow(controller)
+    window.timer.stop()
+    now = time.monotonic()
+    controller.state.trend_history.clear()
+    controller.state.trend_history.extend(
+        (now - age_s, 41.0, 35.0) for age_s in range(2 * 3600, -1, -2)
+    )
+    window.pages.setCurrentIndex(window.PAGE_THERMAL)
+    window._render()
+    app.processEvents()
+
+    assert window.thermal_trend_caption.text().endswith("LAST 5 MIN")
+    assert window.thermal_range_buttons[300].objectName() == "tabButtonActive"
+    assert len(window.thermal_curve.xData) <= 152
+    assert window.thermal_trend_since.text() == ""
+
+    window.thermal_range_buttons[24 * 3600].click()
+    window._render()
+
+    assert window.thermal_trend_caption.text().endswith("LAST 24 H")
+    assert window.thermal_range_buttons[300].objectName() == "tabButton"
+    assert window.thermal_curve.xData[0] <= -119
+    assert window.thermal_heater_curve.yData[-1] == 35.0
+    assert window.thermal_trend_since.text().startswith("Data since ")
     window.close()

@@ -18,7 +18,7 @@ from microplaite_ui.config import (
     DEFAULT_PID_LIMIT,
     THERMAL_TEST_MAX_TARGET_C,
 )
-from microplaite_ui.core.state import AppState, normalize_pump_target_rpm
+from microplaite_ui.core.state import TREND_PERIOD_S, AppState, normalize_pump_target_rpm
 from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
 from microplaite_ui.esp32.parser import ParsedMessage, parse_line
 from microplaite_ui.services.recipe_runner import (
@@ -1179,6 +1179,13 @@ class AppController:
         self.state.last_error = "ESP32 not connected"
         self.logs.append(message)
 
+    def _add_trend_sample(self, temp_c: float) -> None:
+        now = time.monotonic()
+        trend = self.state.trend_history
+        if trend and now - trend[-1][0] < TREND_PERIOD_S:
+            return
+        trend.append((now, temp_c, float(self.state.heater_output_percent or 0.0)))
+
     def _apply(self, message: ParsedMessage) -> None:
         direction = message.fields.get("pump_direction")
         has_direction = "pump_direction" in message.fields
@@ -1234,11 +1241,16 @@ class AppController:
                 if time_ms is None:
                     time_ms = int((time.monotonic() - self._history_clock_start) * 1000)
                 self.state.temp_history.append((int(time_ms), float(temp_c)))
+                self._add_trend_sample(float(temp_c))
         elif message.is_log and self.state.temp_c is not None:
             time_ms = self.state.time_ms
             if time_ms is None:
                 time_ms = len(self.state.temp_history) * DEFAULT_LOG_PERIOD_MS
             self.state.temp_history.append((time_ms, self.state.temp_c))
+            # Legacy and fake-client LOG lines carry the thermocouple flag that V2 STATUS
+            # sends as temperature_valid.
+            if message.fields.get("sensor_valid") is True:
+                self._add_trend_sample(float(self.state.temp_c))
         if message.is_status and self._is_v2 and self.logging_active:
             try:
                 self._status_logger.write_status(self.state)

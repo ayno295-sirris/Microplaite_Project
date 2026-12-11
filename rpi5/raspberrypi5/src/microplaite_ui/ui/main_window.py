@@ -7,12 +7,24 @@ import math
 import os
 import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QImageReader,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTextCursor,
+    QTextFormat,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -32,6 +44,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -42,7 +55,7 @@ from microplaite_ui.config import (
     SCREEN_WIDTH,
 )
 from microplaite_ui.core.controller import AppController
-from microplaite_ui.core.state import AppState, derive_system_status
+from microplaite_ui.core.state import TREND_PERIOD_S, AppState, derive_system_status
 from microplaite_ui.services.camera_process import CameraProcess
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 from microplaite_ui.services.recipe_runner import RecipeExecutionError, RecipeRunState
@@ -61,6 +74,7 @@ from microplaite_ui.services.storage import (
 )
 from microplaite_ui.services.timelapse import TimelapseService, TimelapseSettings
 from microplaite_ui.ui.fonts import load_fonts
+from microplaite_ui.ui.icons import ICON_SIZE_PX, line_pixmap, nav_icon
 from microplaite_ui.ui.generated.ui_recipes_page import Ui_RecipesPage
 from microplaite_ui.ui.styles import QSS
 
@@ -68,6 +82,19 @@ LOGGER = logging.getLogger(__name__)
 # The ESP32 session is LOST when the GUI consumes no STATUS for 2 s. A late UI tick
 # is logged so a freeze can be traced to what the operator was doing.
 GUI_STALL_WARNING_S = 1.0
+ALARM_ICON_SIZE_PX = 28
+# Icon and stroke colour per alarm bar level, matching the bar text colour.
+ALARM_ICONS = {"None": ("Ok", "#4a5563"), "Warning": ("Alert", "#7a4500"), "Alarm": ("Alert", "#ffffff")}
+# Thermal trend ranges: button text, span (s), tick step (s), caption.
+TREND_RANGES = (
+    ("5 min", 300, 60, "LAST 5 MIN"),
+    ("1 h", 3600, 900, "LAST HOUR"),
+    ("24 h", 24 * 3600, 6 * 3600, "LAST 24 H"),
+)
+TREND_MAX_POINTS = 1500
+# Samples land 2.0-2.2 s apart (status poll timing); a longer spacing is a missing stretch.
+TREND_GAP_S = 3.5 * TREND_PERIOD_S
+TREND_AXIS_WIDTH_PX = 56
 
 
 class ClickableCard(QFrame):
@@ -255,6 +282,7 @@ class MainWindow(QMainWindow):
         self._recipe_store = recipe_store or RecipeStore()
         self._selected_recipe: RecipeDefinition | None = None
         self._show_recipe_progress = False
+        self._highlighted_recipe_step = 0
         self._loading_preferences = False
         self._port_labels: list[QLabel] = []
         self._status_pills: list[QLabel] = []
@@ -387,7 +415,7 @@ class MainWindow(QMainWindow):
 
         status = QLabel("DISCONNECTED")
         status.setObjectName("statusPillIdle")
-        status.setFixedWidth(170)
+        status.setFixedWidth(220)  # fits "ESP32 DISCONNECTED"
         self._status_pills.append(status)
         self.logging_chip = QLabel("CSV off")
         self.logging_chip.setObjectName("chipNeutral")
@@ -412,6 +440,10 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(bar)
         row.setContentsMargins(16, 4, 16, 4)
         row.setSpacing(12)
+        self.alarm_icon = QLabel()
+        self.alarm_icon.setFixedSize(ALARM_ICON_SIZE_PX, ALARM_ICON_SIZE_PX)
+        self.alarm_icon.setPixmap(line_pixmap(*ALARM_ICONS["None"], ALARM_ICON_SIZE_PX))
+        row.addWidget(self.alarm_icon)
         text = QVBoxLayout()
         text.setSpacing(0)
         self.alarm_title = QLabel("No active alarm")
@@ -443,9 +475,14 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(16, 6, 16, 10)
         row.setSpacing(8)
         self._nav_buttons: list[tuple[QPushButton, tuple[int, ...]]] = []
+        self._nav_icons: dict[QPushButton, tuple[QIcon, QIcon]] = {}
         for label, pages in self.NAV_ITEMS:
             button = QPushButton(label)
             button.setObjectName("navButton")
+            # Dark icon on the white button, white icon on the active dark button.
+            self._nav_icons[button] = (nav_icon(label, "#1f2a37"), nav_icon(label, "#ffffff"))
+            button.setIcon(self._nav_icons[button][0])
+            button.setIconSize(QSize(ICON_SIZE_PX, ICON_SIZE_PX))
             button.setFixedHeight(56)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.clicked.connect(lambda _checked=False, page=pages[0]: self.pages.setCurrentIndex(page))
@@ -457,7 +494,10 @@ class MainWindow(QMainWindow):
     def _page_changed(self, index: int) -> None:
         self.page_name_label.setText(self.PAGE_NAMES.get(index, ""))
         for button, pages in self._nav_buttons:
-            self._set_object_name(button, "navButtonActive" if index in pages else "navButton")
+            active = index in pages
+            self._set_object_name(button, "navButtonActive" if active else "navButton")
+            button.setIcon(self._nav_icons[button][1 if active else 0])
+        self._trend_drawn_at = None
 
     def _build_home_page(self) -> QWidget:
         root, layout = self._page_root()
@@ -495,13 +535,20 @@ class MainWindow(QMainWindow):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        top.addWidget(self._caption("THERMAL CONTROL"))
-        top.addStretch()
-        self.home_thermo_dot = self._status_dot()
-        self.home_thermo_label = self._small_text("Thermocouple --")
-        top.addWidget(self.home_thermo_dot)
-        top.addWidget(self.home_thermo_label)
-        top.addSpacing(8)
+        heading = QVBoxLayout()
+        heading.setSpacing(6)
+        heading.addWidget(self._caption("THERMAL CONTROL"))
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.home_pid_chip = QLabel("PID off")
+        self.home_pid_chip.setObjectName("chipNeutral")
+        self.home_thermo_label = QLabel("Thermocouple --")
+        self.home_thermo_label.setObjectName("chipNeutral")
+        chips.addWidget(self.home_pid_chip)
+        chips.addWidget(self.home_thermo_label)
+        chips.addStretch()
+        heading.addLayout(chips)
+        top.addLayout(heading, 1)
         self.start_button = self._button("START", "primaryButton", 200, 48)
         self.start_button.clicked.connect(self._toggle_pid)
         top.addWidget(self.start_button)
@@ -516,6 +563,10 @@ class MainWindow(QMainWindow):
         self.home_temp_value.setObjectName("temperatureValue")
         self.home_temp_value.setMinimumWidth(340)
         measured.addWidget(self.home_temp_value)
+        # Shown only while the reading is stale, so the operator keeps the last known value.
+        self.home_last_temp = self._small_text("")
+        self.home_last_temp.setVisible(False)
+        measured.addWidget(self.home_last_temp)
         measured.addStretch()
         values.addLayout(measured)
 
@@ -569,14 +620,9 @@ class MainWindow(QMainWindow):
     def _home_pump_card(self) -> ClickableCard:
         card, box = self._home_side_card("pumpCard", "PUMP", 166)
         card.clicked.connect(self.show_pump_page)
-        status = QHBoxLayout()
-        status.setSpacing(6)
-        self.home_pump_dot = self._status_dot()
-        self.home_pump_status = self._small_text("Stopped")
-        status.addWidget(self.home_pump_dot)
-        status.addWidget(self.home_pump_status)
-        status.addStretch()
-        box.addLayout(status)
+        self.home_pump_status = QLabel("Stopped")
+        self.home_pump_status.setObjectName("chipNeutral")
+        box.addWidget(self.home_pump_status, 0, Qt.AlignmentFlag.AlignLeft)
         box.addStretch()
         self.home_pump_rpm = QLabel("0 RPM")
         self.home_pump_rpm.setObjectName("metricValue")
@@ -586,14 +632,9 @@ class MainWindow(QMainWindow):
     def _home_timelapse_card(self) -> ClickableCard:
         card, box = self._home_side_card("timelapseCard", "TIMELAPSE", 166)
         card.clicked.connect(self.show_timelapse_page)
-        status = QHBoxLayout()
-        status.setSpacing(6)
-        self.home_timelapse_dot = self._status_dot()
-        self.home_timelapse_status = self._small_text("Stopped")
-        status.addWidget(self.home_timelapse_dot)
-        status.addWidget(self.home_timelapse_status)
-        status.addStretch()
-        box.addLayout(status)
+        self.home_timelapse_status = QLabel("Stopped")
+        self.home_timelapse_status.setObjectName("chipNeutral")
+        box.addWidget(self.home_timelapse_status, 0, Qt.AlignmentFlag.AlignLeft)
         box.addStretch()
         self.home_timelapse_count = QLabel("0")
         self.home_timelapse_count.setObjectName("metricValue")
@@ -721,6 +762,7 @@ class MainWindow(QMainWindow):
         self.recipe_start_button = form.recipe_start_button
         self.recipe_stop_button = form.recipe_stop_button
         self.recipe_preview = form.recipe_preview
+        self.recipe_name_label.setWordWrap(True)
         QScroller.grabGesture(
             self.recipe_preview.viewport(), QScroller.ScrollerGestureType.TouchGesture
         )
@@ -746,6 +788,7 @@ class MainWindow(QMainWindow):
     def _select_recipe(self, index: int) -> None:
         self._selected_recipe = None
         self._show_recipe_progress = False
+        self._highlighted_recipe_step = -1
         self.recipe_preview.clear()
         self.recipe_step_label.setText("-")
         self.recipe_progress_label.setText("step 0 / 0")
@@ -786,13 +829,46 @@ class MainWindow(QMainWindow):
         graph_box.setContentsMargins(20, 14, 20, 12)
         graph_box.setSpacing(6)
         graph_header = QHBoxLayout()
-        graph_header.addWidget(self._caption("TEMPERATURE · LAST 5 MIN"))
-        graph_header.addStretch()
-        graph_header.addWidget(self._small_text("━ Measured     ╌ Setpoint"))
+        graph_header.setSpacing(8)
+        self.thermal_trend_caption = self._caption("")
+        graph_header.addWidget(self.thermal_trend_caption, 1)
+        self.thermal_range_buttons: dict[int, QPushButton] = {}
+        for text, span_s, _, _ in TREND_RANGES:
+            button = self._button(text, "tabButton", 76, 40)
+            button.clicked.connect(lambda _checked=False, span=span_s: self._set_trend_range(span))
+            self.thermal_range_buttons[span_s] = button
+            graph_header.addWidget(button)
         graph_box.addLayout(graph_header)
-        self.thermal_plot, _, _ = self._plot(mini=False)
+        legend = self._small_text(
+            '<span style="color:#1f5fbf">━━</span> Measured&nbsp;&nbsp;&nbsp; '
+            '<span style="color:#4a5563">╌╌</span> Setpoint&nbsp;&nbsp;&nbsp; '
+            '<span style="color:#cfd6de">██</span> Heater output'
+        )
+        legend_row = QHBoxLayout()
+        legend_row.addWidget(legend)
+        legend_row.addStretch()
+        self.thermal_trend_since = self._small_text("")
+        legend_row.addWidget(self.thermal_trend_since)
+        graph_box.addLayout(legend_row)
+        self.thermal_plot, self.thermal_curve, _ = self._plot(mini=False)
+        # Fed by the 24 h trend history, not by the 5 min history of the other graphs.
+        self._plot_curves.remove(self.thermal_curve)
+        thermal_item = self.thermal_plot.getPlotItem()
+        thermal_item.getAxis("left").showLabel(False)
+        thermal_item.getAxis("bottom").showLabel(False)
+        thermal_item.getAxis("bottom").setStyle(showValues=False)
+        self.thermal_heater_plot, self.thermal_heater_curve = self._heater_plot()
+        self.thermal_heater_plot.setXLink(self.thermal_plot)
+        for plot in (self.thermal_plot, self.thermal_heater_plot):
+            plot.getPlotItem().getAxis("left").setWidth(TREND_AXIS_WIDTH_PX)
+            plot.getPlotItem().setContentsMargins(0, 0, 16, 0)
+        # Let the "−60 min" and "now" labels at both ends overflow the axis by up to 40 px.
+        self.thermal_heater_plot.getPlotItem().getAxis("bottom").setStyle(hideOverlappingLabels=40)
         graph_box.addWidget(self.thermal_plot, 1)
+        graph_box.addWidget(self.thermal_heater_plot)
         left.addWidget(self.thermal_graph_card)
+        self._trend_drawn_at: float | None = None
+        self._set_trend_range(TREND_RANGES[0][1])
 
         diagnostics = QHBoxLayout()
         diagnostics.setSpacing(12)
@@ -1349,45 +1425,46 @@ class MainWindow(QMainWindow):
         body = QHBoxLayout()
         body.setSpacing(12)
 
-        controls_card = self._plain_card("card", width=360, height=516)
-        controls = QVBoxLayout(controls_card)
-        controls.setContentsMargins(18, 14, 18, 14)
-        controls.setSpacing(8)
-        header = QHBoxLayout()
-        header.addWidget(self._caption("LIVE VIDEO"))
-        header.addStretch()
+        self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
+        self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
+        body.addWidget(self.camera_preview, 0, Qt.AlignTop)
+
+        column = QVBoxLayout()
+        column.setSpacing(12)
+
+        live_card, live_box = self._camera_card("LIVE VIDEO")
         self.camera_preview_badge = QLabel("No image")
         self.camera_preview_badge.setObjectName("previewBadge")
-        header.addWidget(self.camera_preview_badge)
-        controls.addLayout(header)
+        live_box.itemAt(0).layout().addWidget(self.camera_preview_badge)
         live = QHBoxLayout()
         live.setSpacing(8)
-        self.camera_start_live_button = self._button("START LIVE", "okButton", 158, 52)
-        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 158, 52)
+        self.camera_start_live_button = self._button("START LIVE", "okButton", 180, 56)
+        self.camera_stop_live_button = self._button("STOP LIVE", "secondaryButton", 180, 56)
         self.camera_start_live_button.clicked.connect(self._start_live_video)
         self.camera_stop_live_button.clicked.connect(self._stop_live_video)
         live.addWidget(self.camera_start_live_button)
         live.addWidget(self.camera_stop_live_button)
-        controls.addLayout(live)
-
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("ZOOM"))
+        live.addStretch()
+        live_box.addLayout(live)
         zoom = QHBoxLayout()
         zoom.setSpacing(8)
-        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 64, 48)
-        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 64, 48)
+        zoom.addWidget(self._small_text("Zoom"))
+        zoom.addStretch()
+        self.camera_zoom_out_button = self._button("-", "smallDarkButton", 56, 48)
+        self.camera_zoom_in_button = self._button("+", "smallDarkButton", 56, 48)
         self.camera_zoom_label = QLabel("100%")
         self.camera_zoom_label.setObjectName("previewBadge")
+        self.camera_zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.camera_zoom_label.setFixedWidth(72)
         self.camera_zoom_out_button.clicked.connect(self._zoom_camera_out)
         self.camera_zoom_in_button.clicked.connect(self._zoom_camera_in)
         zoom.addWidget(self.camera_zoom_out_button)
         zoom.addWidget(self.camera_zoom_label)
         zoom.addWidget(self.camera_zoom_in_button)
-        zoom.addStretch()
-        controls.addLayout(zoom)
+        live_box.addLayout(zoom)
+        column.addWidget(live_card)
 
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("VIDEO RECORDING"))
+        video_card, video_box = self._camera_card("VIDEO RECORDING")
         self.camera_record_video_check = QCheckBox("Record video")
         self.camera_record_video_check.toggled.connect(self._set_record_video_enabled)
         self.camera_video_storage_combo = self._video_storage_combo()
@@ -1396,16 +1473,19 @@ class MainWindow(QMainWindow):
         self.camera_video_status.setObjectName("tinyText")
         self.camera_video_status.setWordWrap(True)
         self.camera_video_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        controls.addWidget(self.camera_record_video_check)
-        controls.addWidget(self.camera_video_storage_combo)
-        controls.addWidget(self.camera_video_status)
+        record = QHBoxLayout()
+        record.setSpacing(12)
+        record.addWidget(self.camera_record_video_check)
+        record.addWidget(self.camera_video_storage_combo, 1)
+        video_box.addLayout(record)
+        video_box.addWidget(self.camera_video_status)
+        column.addWidget(video_card)
 
-        controls.addSpacing(6)
-        controls.addWidget(self._caption("LIGHT (NEOPIXEL)"))
+        light_card, light_box = self._camera_card("LIGHTING (NEOPIXEL)")
         light = QHBoxLayout()
         light.setSpacing(8)
-        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 158, 48)
-        self.camera_neopixel_off_button = self._button("LED OFF", "secondaryButton", 158, 48)
+        self.camera_neopixel_on_button = self._button("LED ON", "okButton", 180, 56)
+        self.camera_neopixel_off_button = self._button("LED OFF", "secondaryButton", 180, 56)
         self.camera_neopixel_on_button.clicked.connect(
             lambda: self._set_neopixel_enabled(True)
         )
@@ -1414,21 +1494,30 @@ class MainWindow(QMainWindow):
         )
         light.addWidget(self.camera_neopixel_on_button)
         light.addWidget(self.camera_neopixel_off_button)
-        controls.addLayout(light)
+        light.addStretch()
+        light_box.addLayout(light)
         self.camera_keep_neopixel_on_check = QCheckBox("Keep NeoPixel On")
         self.camera_keep_neopixel_on_check.toggled.connect(
             self._set_neopixel_keep_on
         )
-        controls.addWidget(self.camera_keep_neopixel_on_check)
-        controls.addStretch()
-        body.addWidget(controls_card)
-
-        self.camera_preview = self._camera_view("USB camera not connected", "cameraFullPreview", zoomable=True)
-        self.camera_preview.setFixedSize(*self.CAMERA_FULL_PREVIEW_SIZE)
-        body.addWidget(self.camera_preview, 0, Qt.AlignCenter)
-        body.addStretch()
+        light_box.addWidget(self.camera_keep_neopixel_on_check)
+        column.addWidget(light_card)
+        column.addStretch()
+        body.addLayout(column, 1)
         layout.addLayout(body)
         return root
+
+    def _camera_card(self, caption: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(20, 14, 20, 14)
+        box.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(self._caption(caption))
+        header.addStretch()
+        box.addLayout(header)
+        return card, box
 
     def _page_root(self) -> tuple[QWidget, QVBoxLayout]:
         root = QWidget()
@@ -1657,6 +1746,59 @@ class MainWindow(QMainWindow):
         self._plot_curves.append(curve)
         self._target_lines.append(target)
         return plot, curve, target
+
+    def _heater_plot(self) -> tuple[pg.PlotWidget, pg.PlotDataItem]:
+        plot = pg.PlotWidget()
+        plot.setBackground("#ffffff")
+        plot.setMouseEnabled(x=False, y=False)
+        plot.setMenuEnabled(False)
+        plot.hideButtons()
+        # No grid here: pyqtgraph ignores hideOverlappingLabels on an axis that draws a grid.
+        plot.setFixedHeight(88)
+        plot.setYRange(-3, 106, padding=0)
+        plot.getPlotItem().getAxis("left").setTicks([[(0, "0 %"), (100, "100 %")]])
+        curve = plot.plot([], [], pen=pg.mkPen("#9aa5b1", width=1), fillLevel=0, brush=pg.mkBrush("#cfd6de"))
+        return plot, curve
+
+    def _set_trend_range(self, span_s: int) -> None:
+        self._trend_span_s = span_s
+        for button_span, button in self.thermal_range_buttons.items():
+            self._set_object_name(button, "tabButtonActive" if button_span == span_s else "tabButton")
+        _, _, step_s, caption = next(item for item in TREND_RANGES if item[1] == span_s)
+        self.thermal_trend_caption.setText(f"TEMPERATURE AND HEATER OUTPUT · {caption}")
+        ticks = [(-ago_s / 60, _ago_text(ago_s)) for ago_s in range(span_s, -1, -step_s)]
+        for plot in (self.thermal_plot, self.thermal_heater_plot):
+            plot.getPlotItem().getAxis("bottom").setTicks([ticks])
+        # A 1 % margin keeps the end ticks inside the view, so their labels are drawn.
+        self.thermal_plot.setXRange(-span_s / 60, 0, padding=0.01)
+        self._trend_drawn_at = None
+
+    def _render_trend(self, state: AppState) -> None:
+        """Redraw at most once per trend sample, and only while the Thermal page shows."""
+        now = time.monotonic()
+        if self.pages.currentIndex() != self.PAGE_THERMAL:
+            return
+        if self._trend_drawn_at is not None and now - self._trend_drawn_at < TREND_PERIOD_S:
+            return
+        self._trend_drawn_at = now
+        xs, temps, heater = _trend_series(state.trend_history, now, self._trend_span_s)
+        self.thermal_curve.setData(xs, temps, connect="finite")
+        self.thermal_heater_curve.setData(xs, heater)
+        trend = state.trend_history
+        # The trend starts with the app; say so when it does not fill the selected range.
+        if trend and now - trend[0][0] < self._trend_span_s:
+            started = datetime.now().timestamp() - (now - trend[0][0])
+            self.thermal_trend_since.setText(f"Data since {datetime.fromtimestamp(started):%H:%M}")
+        else:
+            self.thermal_trend_since.setText("" if trend else "No data yet")
+        values = [temp for temp in temps if not math.isnan(temp)] + [self._display_target_c()]
+        low, high = min(values), max(values)
+        if high - low < 1.0:
+            middle = (low + high) / 2
+            low, high = middle - 0.5, middle + 0.5
+        else:
+            low, high = low - 0.25, high + 0.25
+        self.thermal_plot.setYRange(low, high, padding=0)
 
     def _camera_view(self, text: str, object_name: str, zoomable: bool = False) -> QLabel:
         label = ZoomableCameraView(text) if zoomable else QLabel(text)
@@ -2438,6 +2580,7 @@ class MainWindow(QMainWindow):
         self._render_timelapse()
         self._render_camera(state)
         self._render_plots(state)
+        self._render_trend(state)
         self._render_recipe()
         activation_allowed = self.controller.activation_allowed
         recipe_running = self.controller.recipe_progress.state is RecipeRunState.RUNNING
@@ -2531,6 +2674,7 @@ class MainWindow(QMainWindow):
             self.recipe_state_label.setText(progress.state.value)
             self.recipe_error_label.setText(progress.error)
         running = progress.state is RecipeRunState.RUNNING
+        self._highlight_recipe_step(progress.step_number if self._show_recipe_progress and running else 0)
         self.recipe_combo.setEnabled(not running)
         self.recipe_start_button.setEnabled(
             self._selected_recipe is not None
@@ -2538,6 +2682,21 @@ class MainWindow(QMainWindow):
             and not running
         )
         self.recipe_stop_button.setEnabled(running)
+
+    def _highlight_recipe_step(self, step_number: int) -> None:
+        if step_number == self._highlighted_recipe_step:
+            return
+        self._highlighted_recipe_step = step_number
+        selections = []
+        block = self.recipe_preview.document().findBlockByNumber(step_number - 1)
+        if step_number > 0 and block.isValid():
+            selection = QTextEdit.ExtraSelection()
+            selection.format.setBackground(QColor("#eef3fa"))
+            selection.format.setFontWeight(QFont.Weight.Bold)
+            selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            selection.cursor = QTextCursor(block)
+            selections.append(selection)
+        self.recipe_preview.setExtraSelections(selections)
 
     def _render_header(self, state: AppState, status: str) -> None:
         port_status = state.comm_state or ("connected" if state.connected else "disconnected")
@@ -2600,18 +2759,22 @@ class MainWindow(QMainWindow):
             for label in (self.alarm_title, self.alarm_detail):
                 label.style().unpolish(label)
                 label.style().polish(label)
+            self.alarm_icon.setPixmap(line_pixmap(*ALARM_ICONS[level], ALARM_ICON_SIZE_PX))
         self.alarm_title.setText(title)
         self.alarm_detail.setText(detail)
         self.alarm_detail.setVisible(bool(detail))
         self.alarm_bar.setToolTip("\n".join(alarms))
         self.clear_button.setVisible(clear_visible)
 
-    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
-        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+    def _link_up(self, state: AppState) -> bool:
         requires_session = bool(
             getattr(self.controller.client, "requires_active_session", False)
         )
-        if state.connected and (not requires_session or state.session_state == "READY"):
+        return state.connected and (not requires_session or state.session_state == "READY")
+
+    def _live_sensor(self, state: AppState) -> tuple[float | None, bool | None]:
+        """Last temperature only while the ESP32 link is up; otherwise it is stale."""
+        if self._link_up(state):
             return state.temp_c, state.sensor_valid
         return None, None
 
@@ -2624,11 +2787,28 @@ class MainWindow(QMainWindow):
         self._set_object_name(
             self.home_temp_value, "temperatureValue" if temp_c is not None else "temperatureValueStale"
         )
-        self._set_dot(self.home_thermo_dot, bool(sensor_valid), alarm=sensor_valid is False)
+        history = state.temp_history
+        self.home_last_temp.setVisible(temp_c is None and bool(history))
+        if history:
+            self.home_last_temp.setText(f"Last value {_temp(history[-1][1])}")
+        pid_running = state.mode == "PID"
+        if not self._link_up(state):
+            pid_text = "PID unknown"
+        else:
+            pid_text = "PID running" if pid_running else "PID off"
+        self.home_pid_chip.setText(pid_text)
+        self._set_object_name(self.home_pid_chip, "chipOk" if pid_text == "PID running" else "chipNeutral")
         self.home_thermo_label.setText(f"Thermocouple {_flag(sensor_valid, 'OK', 'Invalid')}")
+        self._set_object_name(self.home_thermo_label, "chipAlarm" if sensor_valid is False else "chipNeutral")
         pump_status = _pump_status(state)
-        self._set_dot(self.home_pump_dot, state.pump.readback is True and state.pump.running)
         self.home_pump_status.setText(pump_status)
+        if state.pump.readback is True and state.pump.running:
+            pump_chip = "chipOk"
+        elif pump_status == "Unconfirmed":
+            pump_chip = "chipWarning"
+        else:
+            pump_chip = "chipNeutral"
+        self._set_object_name(self.home_pump_status, pump_chip)
         self.home_pump_rpm.setText(
             _reported_rpm(state) if state.pump.readback is True else "-- RPM"
         )
@@ -2757,9 +2937,13 @@ class MainWindow(QMainWindow):
             status = "capture in progress"
         elif live_active and not snap.running:
             status = "live video active"
-        self._set_dot(self.home_timelapse_dot, snap.running or live_active)
         home_status = "Running" if snap.running else ("Live" if live_active else "Stopped")
         self.home_timelapse_status.setText("Storage error" if snap.storage_error else home_status)
+        if snap.storage_error:
+            timelapse_chip = "chipWarning"
+        else:
+            timelapse_chip = "chipOk" if snap.running or live_active else "chipNeutral"
+        self._set_object_name(self.home_timelapse_status, timelapse_chip)
         self.home_timelapse_count.setText(str(snap.frames_captured))
         self.timelapse_path.setText(f"Path: {snap.storage_path}")
         self.timelapse_status.setText(status.title())
@@ -2898,7 +3082,7 @@ class MainWindow(QMainWindow):
             curve.setData(xs, ys)
         for target in self._target_lines:
             target.setValue(target_c)
-        for plot in (self.home_temp_plot, self.temperature_plot, self.thermal_plot):
+        for plot in (self.home_temp_plot, self.temperature_plot):
             plot.setYRange(low, high, padding=0)
             if xs:
                 plot.setXRange(max(0, xs[-1] - 300), max(10, xs[-1]), padding=0)
@@ -2943,6 +3127,49 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         super().closeEvent(event)
+
+
+def _trend_series(
+    samples: Iterable[tuple[float, float, float]], now: float, span_s: float
+) -> tuple[list[float], list[float], list[float]]:
+    """Minutes before now, temperatures and heater outputs over the last span_s seconds.
+
+    Samples are averaged in groups to keep at most TREND_MAX_POINTS points. A missing
+    stretch (link lost, invalid thermocouple) breaks the temperature line with NaN and
+    leaves the heater band empty, instead of drawing across it.
+    """
+    recent = [sample for sample in samples if sample[0] >= now - span_s]
+    group = max(1, math.ceil(len(recent) / TREND_MAX_POINTS))
+    # Split at missing stretches before averaging, so a group never spans one.
+    segments: list[list[tuple[float, float, float]]] = []
+    for sample in recent:
+        if segments and sample[0] - segments[-1][-1][0] <= TREND_GAP_S:
+            segments[-1].append(sample)
+        else:
+            segments.append([sample])
+    xs: list[float] = []
+    temps: list[float] = []
+    heater: list[float] = []
+    for number, segment in enumerate(segments):
+        if number > 0:
+            for edge_s in (segments[number - 1][-1][0] + TREND_PERIOD_S, segment[0][0] - TREND_PERIOD_S):
+                xs.append((edge_s - now) / 60)
+                temps.append(math.nan)
+                heater.append(0.0)
+        for index in range(0, len(segment), group):
+            chunk = segment[index:index + group]
+            xs.append((chunk[-1][0] - now) / 60)
+            temps.append(sum(sample[1] for sample in chunk) / len(chunk))
+            heater.append(sum(sample[2] for sample in chunk) / len(chunk))
+    return xs, temps, heater
+
+
+def _ago_text(ago_s: int) -> str:
+    if ago_s == 0:
+        return "now"
+    if ago_s < 3600:
+        return f"−{ago_s // 60} min"
+    return f"−{ago_s // 3600} h"
 
 
 def _temp(value: float | None) -> str:
