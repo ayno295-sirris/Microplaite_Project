@@ -230,13 +230,10 @@ void HeaterService::resetPidState()
 
 void HeaterService::updatePid(float temperatureC)
 {
+    // No integral reset above the target: with thermocouple noise (~0.1 C sd), single readings
+    // above the target kept clearing it and held the plate ~0.2 C low. The anti-windup below
+    // freezes the integral while the output is clamped, and P + D drive the output to 0.
     const float errorC = _targetC - temperatureC;
-    if (errorC <= 0.0f) {
-        _pidIntegral = 0.0f;
-        outputOff();
-        return;
-    }
-
     const uint32_t now = millis();
     if (_pidLastComputeMs == 0) {
         _pidLastComputeMs = now;
