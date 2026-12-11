@@ -19,8 +19,10 @@ from microplaite_ui.esp32.v2_client import V2Client
 from microplaite_ui.esp32.v2_serial_transport import SerialV2Transport
 from microplaite_ui.esp32.v2_session import V2Session
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
+from microplaite_ui.services.phone_alerts import PhoneAlerts
 from microplaite_ui.services.run_marker import RunMarker
 from microplaite_ui.ui.main_window import MainWindow
+from microplaite_ui.ui.screen_sleep import ScreenSleep
 
 LOGGER = logging.getLogger(__name__)
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s"
@@ -133,7 +135,13 @@ def run_gui(
     controller.recover_previous_run()
     if getattr(selected_client, "requires_active_session", False):
         controller.open_connection()
-    window = MainWindow(controller)
+    # Screen sleep only on the bench touchscreen (fullscreen), never on a desktop.
+    screen_sleep = ScreenSleep() if fullscreen else None
+    if screen_sleep is not None:
+        app.installEventFilter(screen_sleep)
+    window = MainWindow(
+        controller, phone_alerts=PhoneAlerts.from_file(), screen_sleep=screen_sleep
+    )
     _close_on_sigterm(window)
     if fullscreen:
         window.showFullScreen()

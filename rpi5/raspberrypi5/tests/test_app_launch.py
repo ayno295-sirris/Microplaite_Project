@@ -18,14 +18,19 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "launch_microplaite
 @dataclass
 class _FakeApplication:
     exit_code: int = 0
+    event_filter: object = None
 
     def exec(self) -> int:
         return self.exit_code
 
+    def installEventFilter(self, event_filter: object) -> None:
+        self.event_filter = event_filter
+
 
 class _FakeWindow:
-    def __init__(self, controller: object) -> None:
+    def __init__(self, controller: object, **kwargs: object) -> None:
         self.controller = controller
+        self.screen_sleep = kwargs.get("screen_sleep")
         self.shown = False
         self.fullscreen = False
 
@@ -50,8 +55,12 @@ def launch_fakes(monkeypatch: pytest.MonkeyPatch) -> tuple[list[_FakeWindow], ob
     monkeypatch.setattr(
         app_main,
         "MainWindow",
-        lambda selected_controller: windows.append(_FakeWindow(selected_controller)) or windows[-1],
+        lambda selected_controller, **kwargs: windows.append(
+            _FakeWindow(selected_controller, **kwargs)
+        ) or windows[-1],
     )
+    monkeypatch.setattr(app_main, "ScreenSleep", lambda: "screen-sleep")
+    monkeypatch.setattr(app_main.PhoneAlerts, "from_file", classmethod(lambda cls: None))
     return windows, controller
 
 
@@ -93,6 +102,7 @@ def test_windowed_launch_shows_normal_window(
     assert windows[0].controller is controller
     assert windows[0].shown is True
     assert windows[0].fullscreen is False
+    assert windows[0].screen_sleep is None
 
 
 def test_fullscreen_launch_shows_fullscreen_window(
@@ -106,6 +116,8 @@ def test_fullscreen_launch_shows_fullscreen_window(
     assert len(windows) == 1
     assert windows[0].shown is False
     assert windows[0].fullscreen is True
+    # Screen sleep only on the bench touchscreen.
+    assert windows[0].screen_sleep == "screen-sleep"
 
 
 def test_second_instance_is_refused_before_controller_construction(
