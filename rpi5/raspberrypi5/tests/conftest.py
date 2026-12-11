@@ -15,3 +15,4 @@ def isolate_preferences(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MICROPLAITE_PREFERENCES_PATH", str(tmp_path / "preferences.json"))
     monkeypatch.setenv("MICROPLAITE_LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("MICROPLAITE_PHONE_ALERTS_FILE", str(tmp_path / "phone_alerts_url"))
+    monkeypatch.setenv("MICROPLAITE_HEARTBEAT_FILE", str(tmp_path / "heartbeat_url"))

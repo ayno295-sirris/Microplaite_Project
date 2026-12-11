@@ -9,7 +9,7 @@ import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QStandardPaths
+from PySide6.QtCore import QLockFile, QStandardPaths, QTimer
 from PySide6.QtWidgets import QApplication
 
 from microplaite_ui.config import DEFAULT_BAUDRATE, app_log_dir, default_serial_port
@@ -19,6 +19,7 @@ from microplaite_ui.esp32.v2_client import V2Client
 from microplaite_ui.esp32.v2_serial_transport import SerialV2Transport
 from microplaite_ui.esp32.v2_session import V2Session
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
+from microplaite_ui.services.heartbeat import PING_PERIOD_S, Heartbeat
 from microplaite_ui.services.phone_alerts import PhoneAlerts
 from microplaite_ui.services.run_marker import RunMarker
 from microplaite_ui.ui.main_window import MainWindow
@@ -143,6 +144,12 @@ def run_gui(
         controller, phone_alerts=PhoneAlerts.from_file(), screen_sleep=screen_sleep
     )
     _close_on_sigterm(window)
+    heartbeat = Heartbeat.from_file()
+    if heartbeat is not None:
+        heartbeat.ping()
+        heartbeat_timer = QTimer(window)
+        heartbeat_timer.timeout.connect(heartbeat.ping)
+        heartbeat_timer.start(PING_PERIOD_S * 1000)
     if fullscreen:
         window.showFullScreen()
     else:
