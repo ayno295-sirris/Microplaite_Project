@@ -9,7 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from microplaite_ui.config import THERMAL_TEST_MAX_TARGET_C
+from microplaite_ui.config import MIN_TARGET_C, THERMAL_TEST_MAX_TARGET_C
 from microplaite_ui.core.state import normalize_pump_target_rpm
 
 DEFAULT_RECIPE_DIRECTORY = Path.home() / "MicroplaiteData" / "recipes"
@@ -136,10 +136,12 @@ class RecipeStore:
         rpm = self._optional_number(source, prefix, data, "rpm")
         seconds = self._optional_number(source, prefix, data, "seconds")
 
-        if target_c is not None and not 0.0 <= target_c <= THERMAL_TEST_MAX_TARGET_C:
+        # WAIT_TEMPERATURE only compares: it may wait for cooling below the setpoint range.
+        min_target_c = MIN_TARGET_C if action is RecipeAction.SET_TEMPERATURE else 0.0
+        if target_c is not None and not min_target_c <= target_c <= THERMAL_TEST_MAX_TARGET_C:
             self._raise(
                 source,
-                f"{prefix}: target_c must be between 0 and {THERMAL_TEST_MAX_TARGET_C:g}",
+                f"{prefix}: target_c must be between {min_target_c:g} and {THERMAL_TEST_MAX_TARGET_C:g}",
             )
         if tolerance_c is not None and tolerance_c < 0.0:
             self._raise(source, f"{prefix}: tolerance_c must be non-negative")

@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 
 from microplaite_ui.config import (
     DEFAULT_LOG_PERIOD_MS,
+    MIN_TARGET_C,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
 )
@@ -2211,7 +2212,7 @@ class MainWindow(QMainWindow):
 
     def _nudge_target(self, delta: float) -> None:
         target = self._display_target_c() + delta
-        self._manual_target_c = round(max(0.0, min(self.controller.max_target_c, target)), 2)
+        self._manual_target_c = round(max(MIN_TARGET_C, min(self.controller.max_target_c, target)), 2)
         self.controller.set_target_from_ui(self._manual_target_c)
         self._save_preferences()
         self._render()
@@ -2748,7 +2749,10 @@ class MainWindow(QMainWindow):
             level = "Alarm"
             title = f"ESP32 {status.lower()}: {_error_text(state.last_error)}"
             detail = "Check the bench, then press CLEAR ERROR."
-            if state.last_error == "SENSOR_INVALID":
+            if state.session_refused and not state.error_latched:
+                # Not latched: the sensor failed at ESP32 boot, only a restart retries it.
+                detail = "Check the temperature sensor, then restart the ESP32."
+            elif state.last_error == "SENSOR_INVALID":
                 # A MAX31856 that reset is only configured again when the ESP32 boots.
                 detail += " If the error stays, restart the ESP32."
         elif alarms:
@@ -2776,6 +2780,7 @@ class MainWindow(QMainWindow):
         self.alarm_detail.setVisible(bool(detail))
         self.alarm_bar.setToolTip("\n".join(alarms))
         self.clear_button.setVisible(clear_visible)
+        self.clear_button.setEnabled(not self.controller.reconnecting)
         self._alarm_changed(level, title, detail)
 
     def _alarm_changed(self, level: str, title: str, detail: str) -> None:

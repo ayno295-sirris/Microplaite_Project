@@ -107,6 +107,10 @@ def test_loads_valid_recipe_with_all_supported_actions(tmp_path: Path) -> None:
             "must be",
         ),
         (
+            {"name": "Bad", "steps": [{"action": "SET_TEMPERATURE", "target_c": 19.9}]},
+            "must be between 20 and 60",
+        ),
+        (
             {"name": "Bad", "steps": [{"action": "PUMP_START", "rpm": 100.1}]},
             "must be",
         ),
@@ -247,3 +251,11 @@ def test_malformed_file_does_not_hide_other_recipe_paths(tmp_path: Path) -> None
     ]
     with pytest.raises(RecipeValidationError):
         RecipeStore(tmp_path).load(tmp_path / "bad.json")
+
+
+def test_recipe_can_wait_for_a_temperature_below_the_minimum_setpoint(tmp_path: Path) -> None:
+    path = tmp_path / "cool.json"
+    step = {"action": "WAIT_TEMPERATURE", "target_c": 18.0, "tolerance_c": 0.5, "timeout_s": 60}
+    path.write_text(json.dumps({"name": "Cool", "steps": [step]}), encoding="utf-8")
+
+    assert RecipeStore(tmp_path).load(path).steps[0].target_c == 18.0
