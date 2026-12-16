@@ -29,6 +29,8 @@ STORAGE_CHECK_INTERVAL_S = 1.0
 # A camera failure (USB dropout, worker restart in 8-12 s) skips one image and the
 # timelapse continues. It ends only after this many failures in a row: 5 min at 10 s.
 MAX_CONSECUTIVE_CAPTURE_FAILURES = 30
+# Float rounding can place the last photo a hair after the end: it is still due.
+END_TOLERANCE_S = 0.001
 # The GUI renders at 5 Hz. Mount detection and free space touch the USB key and
 # can block for seconds if it stalls, so they run in a background thread and the
 # GUI shows the last result, refreshed at most this often.
@@ -307,7 +309,7 @@ class TimelapseService:
             while not self._stop_event.is_set():
                 if (
                     not settings.infinite
-                    and next_capture - started > settings.total_duration_s
+                    and next_capture - started > settings.total_duration_s + END_TOLERANCE_S
                 ):
                     break
                 phase = "waiting for"

@@ -231,6 +231,42 @@ def test_timelapse_skips_missed_slot_instead_of_starting_concurrent_capture(
     assert logs.count("capture skipped because previous capture is still running") == 1
 
 
+@pytest.mark.parametrize(
+    ("started", "interval_s", "total_s", "photos"),
+    [
+        (250.1, 60.0, 60.0, 1),  # (250.1 + 60) - 250.1 is slightly above 60.
+        (84002.2, 180.0, 86400.0, 480),
+        (250.1, 60.0, 119.0, 1),
+    ],
+)
+def test_timelapse_takes_its_last_photo_whatever_the_uptime(
+    tmp_path, started, interval_s, total_s, photos,
+) -> None:
+    now = [started]
+    captures: list[float] = []
+
+    def capture(destination: Path) -> Path:
+        captures.append(now[0])
+        return destination
+
+    service = TimelapseService(
+        capture, lambda: None, lambda: None, lambda _percent: None, clock=lambda: now[0],
+    )
+
+    def wait_until(deadline: float, _check_mount=None) -> bool:
+        now[0] = deadline
+        return True
+
+    service._wait_until = wait_until
+    service._set_snapshot(running=True)
+    service._run_timelapse(
+        TimelapseSettings(interval_s=interval_s, total_duration_s=total_s, light_duration_s=0),
+        tmp_path,
+    )
+
+    assert len(captures) == photos
+
+
 def test_live_video_refuses_when_timelapse_is_running(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(timelapse_module, "INTERNAL_STORAGE", tmp_path)
     fake = FakeHardware()
