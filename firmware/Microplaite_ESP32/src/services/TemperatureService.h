@@ -4,6 +4,7 @@
 #include <SPI.h>
 
 #include <Adafruit_MAX31856.h>
+#include <Adafruit_SPIDevice.h>
 
 class TemperatureService {
 public:
@@ -20,7 +21,10 @@ public:
     uint32_t lastReadMs() const;
 
 private:
+    bool converting();
+
     Adafruit_MAX31856 _thermocouple;
+    Adafruit_SPIDevice _registers; // Same pins: the library keeps its register reads private.
     bool _available = false;
     bool _ready = false;
     float _temperatureC = NAN;

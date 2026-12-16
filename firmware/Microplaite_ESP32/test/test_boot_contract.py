@@ -1,11 +1,14 @@
-"""Source wiring checks only: no firmware build, serial port or hardware access.
+"""Source wiring checks, plus a host test of the MAX31856 fault detection (needs g++).
 
-Run with Python; the existing test_supervision Unity suite covers runtime state
+No firmware build, serial port or hardware access. Run with Python; the existing test_supervision Unity suite covers runtime state
 transitions separately. These checks do not establish physical actuator states.
 """
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
@@ -126,6 +129,18 @@ class BootContract(unittest.TestCase):
         self.assertLess(self.boot.index("_temperature.begin();"), self.boot.index("startLoopWatchdog();"))
         self.assertLess(self.boot.index("Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);"),
                         self.boot.index("Serial.begin(SERIAL_BAUD);"))
+
+    @unittest.skipUnless(shutil.which("g++"), "g++ not installed")
+    def test_sensor_that_stopped_converting_stops_the_heater(self):
+        host = ROOT / "test/host_temperature"
+        services = [ROOT / "src/services" / (name + ".cpp")
+                    for name in ("TemperatureService", "SafetyService", "HeaterService")]
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "host_temperature"
+            for command in (["g++", "-std=c++17", "-Wall", "-I", host / "fakes", "-I", ROOT / "include",
+                             "-I", ROOT / "src", host / "test_main.cpp", *services, "-o", program], [program]):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_pid_keeps_its_integral_above_the_target(self):
         pid = body(source("src/services/HeaterService.cpp"), "void HeaterService::updatePid(float temperatureC)")

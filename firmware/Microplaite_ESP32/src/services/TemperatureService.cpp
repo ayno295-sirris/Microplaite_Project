@@ -4,9 +4,15 @@
 #include "pins.h"
 
 constexpr uint32_t MAX31856_FIRST_CONVERSION_MS = 250;
+// CR0 as begin() leaves it: automatic conversion and open-circuit detection on. After a reset
+// the chip reads 0x00 here, converts nothing and reports 0 C without a fault (datasheet 19-7534,
+// Table 6). MISO stuck low also reads 0x00.
+constexpr uint8_t MAX31856_CR0_RUNNING = MAX31856_CR0_AUTOCONVERT | MAX31856_CR0_OCFAULT0;
 
 TemperatureService::TemperatureService()
-    : _thermocouple(PIN_MAX31856_CS, PIN_MAX31856_MOSI, PIN_MAX31856_MISO, PIN_MAX31856_SCK)
+    : _thermocouple(PIN_MAX31856_CS, PIN_MAX31856_MOSI, PIN_MAX31856_MISO, PIN_MAX31856_SCK),
+      _registers(PIN_MAX31856_CS, PIN_MAX31856_SCK, PIN_MAX31856_MISO, PIN_MAX31856_MOSI, 1000000,
+                 SPI_BITORDER_MSBFIRST, SPI_MODE1)
 {
 }
 
@@ -18,7 +24,7 @@ void TemperatureService::begin()
     _fault = 0;
     _lastReadMs = 0;
 
-    if (!_thermocouple.begin()) {
+    if (!_thermocouple.begin() || !_registers.begin()) {
         Serial.println("MAX31856_ERROR");
         return;
     }
@@ -68,7 +74,9 @@ bool TemperatureService::readNow()
     }
 
     const float temperatureC = _thermocouple.readThermocoupleTemperature();
-    if (isnan(temperatureC)) {
+    // Checked after the temperature, so a reset between the two reads is caught. The chip is not
+    // reconfigured here: the error must stop the heater, and only a restart sets the chip up again.
+    if (isnan(temperatureC) || !converting()) {
         _ready = false;
         _temperatureC = NAN;
         return false;
@@ -77,6 +85,13 @@ bool TemperatureService::readNow()
     _temperatureC = temperatureC;
     _ready = true;
     return true;
+}
+
+bool TemperatureService::converting()
+{
+    const uint8_t address = MAX31856_CR0_REG;
+    uint8_t cr0 = 0;
+    return _registers.write_then_read(&address, 1, &cr0, 1) && cr0 == MAX31856_CR0_RUNNING;
 }
 
 bool TemperatureService::available() const
