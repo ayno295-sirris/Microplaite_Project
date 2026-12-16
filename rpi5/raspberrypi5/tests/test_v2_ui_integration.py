@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import csv
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status, V
 from microplaite_ui.esp32.v2_session import SessionState
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
 from microplaite_ui.main import create_v2_ui_client
+from microplaite_ui.services.phone_alerts import PhoneAlerts
 from microplaite_ui.services.preferences import PreferencesStore, UserPreferences
 from microplaite_ui.services.recipe_runner import (
     RecipeExecutionError,
@@ -1831,6 +1834,84 @@ def test_v2_status_does_not_add_invalid_temperature_to_history() -> None:
     controller.refresh_status()
 
     assert list(controller.state.temp_history) == []
+
+
+def _sensor_invalid_status() -> V2Status:
+    """STATUS sent when the MAX31856 stopped converting: no temperature, no fault bit."""
+    return _status(
+        uptime_ms=1200,
+        temp_c=None,
+        temperature_valid=False,
+        temperature_fault=0,
+        heater_output_percent=0.0,
+        heater_gpio_on=False,
+        safety="ERROR",
+        last_error="SENSOR_INVALID",
+        error_latched=True,
+        system_state="FAULT",
+    )
+
+
+def test_status_without_temperature_clears_the_last_value(tmp_path: Path) -> None:
+    client = RecordingV2Client()
+    client.status_value = _status(temp_c=41.1)
+    controller = AppController(
+        V2UiClient(RecordingSession(client)), status_logger=StatusCsvLogger(tmp_path)
+    )
+    controller.open_connection()
+    path = controller.start_logging()
+    controller.refresh_status()
+    trend = list(controller.state.trend_history)
+    QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+
+    client.status_value = _sensor_invalid_status()
+    controller.refresh_status()
+    controller.stop_logging()
+    window._render()
+
+    assert controller.state.temp_c is None
+    assert [temp for _, temp in controller.state.temp_history][-1] == 41.1
+    assert list(controller.state.trend_history) == trend
+    for label in (window.home_temp_value, window.temperature_temp_value, window.thermal_temp_value):
+        assert label.text() == "--.- °C"
+    assert window.home_last_temp.text() == "Last value 41.10 °C"
+    with path.open(newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert [row["temp_c"] for row in rows] == ["41.1", ""]
+    assert rows[-1]["temperature_valid"] == "False"
+
+
+def test_command_reply_without_temperature_keeps_the_last_value() -> None:
+    controller, client, _ = _ready_controller()
+
+    controller.set_target_from_ui(41.1)
+
+    assert ("heater_set_target", 41.1) in client.calls
+    assert controller.state.temp_c == 24.5
+
+
+@pytest.mark.parametrize(
+    ("last_error", "restart_advised"), [("SENSOR_INVALID", True), ("OVERTEMP", False)]
+)
+def test_sensor_invalid_alarm_advises_an_esp32_restart(last_error: str, restart_advised: bool) -> None:
+    controller, client, _ = _ready_controller()
+    QApplication.instance() or QApplication([])
+    sent: list[tuple[str, str, str]] = []
+    alerts = PhoneAlerts("https://ntfy.example/topic")
+    alerts.send = lambda *args: sent.append(args)
+    window = MainWindow(controller, phone_alerts=alerts)
+    window.timer.stop()
+
+    client.status_value = replace(_sensor_invalid_status(), last_error=last_error)
+    controller.refresh_status()
+    window._render()
+
+    detail = window.alarm_detail.text()
+    assert "press CLEAR ERROR" in detail
+    assert ("restart the ESP32" in detail) is restart_advised
+    assert sent[-1] == ("Alarm", f"ESP32 fault: {last_error}", detail)
 
 
 def test_v2_temperature_history_uses_local_time_when_uptime_is_missing() -> None:

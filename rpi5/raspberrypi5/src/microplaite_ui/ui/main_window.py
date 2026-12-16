@@ -2752,6 +2752,9 @@ class MainWindow(QMainWindow):
             if state.session_refused and not state.error_latched:
                 # Not latched: the sensor failed at ESP32 boot, only a restart retries it.
                 detail = "Check the temperature sensor, then restart the ESP32."
+            elif state.last_error == "SENSOR_INVALID":
+                # A MAX31856 that reset is only configured again when the ESP32 boots.
+                detail += " If the error stays, restart the ESP32."
         elif alarms:
             level = "Warning"
             title, _, detail = alarms[0].partition(": ")
