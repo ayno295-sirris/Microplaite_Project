@@ -9,6 +9,14 @@ class Esp32ClientError(RuntimeError):
     """Recoverable ESP32 communication error."""
 
 
+class Esp32FaultError(Esp32ClientError):
+    """The ESP32 answers but refuses a session while its fault is latched."""
+
+    def __init__(self, error: str, status: ParsedMessage) -> None:
+        super().__init__(error)
+        self.status = status
+
+
 class Esp32Client:
     port: str = ""
 

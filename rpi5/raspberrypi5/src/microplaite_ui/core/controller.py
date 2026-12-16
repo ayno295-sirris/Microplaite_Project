@@ -16,10 +16,11 @@ from microplaite_ui.config import (
     DEFAULT_PID_KI,
     DEFAULT_PID_KP,
     DEFAULT_PID_LIMIT,
+    MIN_TARGET_C,
     THERMAL_TEST_MAX_TARGET_C,
 )
 from microplaite_ui.core.state import TREND_PERIOD_S, AppState, normalize_pump_target_rpm
-from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
+from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError, Esp32FaultError
 from microplaite_ui.esp32.parser import ParsedMessage, parse_line
 from microplaite_ui.services.recipe_runner import (
     RecipeExecutionError,
@@ -42,6 +43,9 @@ class AppController:
     # After LOST the session is reopened (PING, STATUS, SYNC) without any actuator
     # command; the last delay repeats until the link is back.
     AUTO_RECONNECT_DELAYS_S = (5.0, 10.0, 30.0, 60.0)
+    # The ESP32 stops its outputs 3 s after the last HEARTBEAT it received, which may be
+    # as late as the loss seen here. A SYNC before that would keep them running.
+    OUTPUTS_STOPPED_S = 4.0
 
     def __init__(
         self,
@@ -71,6 +75,8 @@ class AppController:
         self._auto_reconnect_attempt = 0
         self._auto_reconnect_thread: threading.Thread | None = None
         self._auto_reconnect_result: tuple[ParsedMessage | None, Exception | None] = (None, None)
+        self._outputs_stopped_at = 0.0
+        self._stop_pending = False
         self._resume_logging = False
         self._link_lost_at: datetime | None = None
         self._link_restored_at: datetime | None = None
@@ -139,8 +145,9 @@ class AppController:
             self._run_marker.write(logging_wanted=self.logging_active or self._resume_logging)
 
     def request_reconnect(self) -> AppState:
-        """RECONNECT button: reopen the session in the background, now.
+        """RECONNECT button: reopen the session in the background.
 
+        It starts now, or as soon as the ESP32 has surely stopped its outputs.
         Closing and reopening the port takes several seconds; the GUI thread must
         keep rendering and consuming STATUS meanwhile.
         """
@@ -150,9 +157,14 @@ class AppController:
         if not callable(getattr(self.client, "reconnect_session", None)):
             return self.reconnect()
         LOGGER.info("Operator requested ESP32 reconnect")
-        self._auto_reconnect_at = time.monotonic()
+        self._auto_reconnect_at = max(time.monotonic(), self._outputs_stopped_at)
         self._service_auto_reconnect()
         return self.state
+
+    @property
+    def reconnecting(self) -> bool:
+        """A reconnect holds the port: commands other than STOP are dropped."""
+        return self._auto_reconnect_thread is not None
 
     @property
     def link_alarm(self) -> str:
@@ -160,6 +172,8 @@ class AppController:
         if self._link_lost_at is None:
             return ""
         lost = f"ESP32 link lost at {self._link_lost_at:%Y-%m-%d %H:%M:%S}"
+        if self._stop_pending:
+            lost += ", STOP pending"
         if self._link_restored_at is not None:
             return (
                 f"{lost}, restored at {self._link_restored_at:%H:%M:%S}: "
@@ -194,9 +208,11 @@ class AppController:
             self._auto_reconnect_result = (None, None)
             if error is None and message is not None:
                 self.state.connected = True
+                self.state.session_refused = False
                 self._apply(message)
                 self._sync_session_state()
-                self._link_restored()
+                if self.state.session_state == "READY":  # It may be LOST again already.
+                    self._link_restored()
             else:
                 LOGGER.warning(
                     "Automatic ESP32 reconnect attempt %d failed: %s",
@@ -204,6 +220,7 @@ class AppController:
                     error,
                 )
                 self.state.session_state = str(getattr(self.client, "session_state", "LOST"))
+                self._show_failure_cause(error)
                 self._schedule_auto_reconnect()
             return False
         if self._auto_reconnect_at is None or time.monotonic() < self._auto_reconnect_at:
@@ -234,16 +251,30 @@ class AppController:
     def _link_restored(self) -> None:
         self._auto_reconnect_at = None
         self._auto_reconnect_attempt = 0
-        if self._link_lost_at is None:
+        self.state.session_refused = False
+        if self._link_lost_at is not None:
+            self._link_restored_at = datetime.now().astimezone()
+            LOGGER.warning(
+                "ESP32 link restored (lost at %s); heater and pump stay stopped",
+                self._link_lost_at.isoformat(timespec="seconds"),
+            )
+            if self._resume_logging:
+                self._resume_logging = False
+                self.start_logging()
+        if self._stop_pending:
+            self._send_stop()
+
+    def _show_failure_cause(self, error: Exception | None) -> None:
+        """Tell a fault latched in the ESP32, which refuses SYNC, from a dead link."""
+        if not isinstance(error, Esp32FaultError):
+            self.state.session_refused = False
+            self.state.last_error = "ESP32 not connected"
             return
-        self._link_restored_at = datetime.now().astimezone()
-        LOGGER.warning(
-            "ESP32 link restored (lost at %s); heater and pump stay stopped",
-            self._link_lost_at.isoformat(timespec="seconds"),
-        )
-        if self._resume_logging:
-            self._resume_logging = False
-            self.start_logging()
+        self.state.session_refused = True
+        self._apply(error.status)
+        self.state.last_error = self.state.last_error or str(error)
+        if self._stop_pending:
+            self._send_stop()
 
     def _check_esp32_restart(self, uptime_ms: object) -> None:
         """Raise an alarm when the ESP32 uptime goes back (watchdog, power, reset).
@@ -337,7 +368,19 @@ class AppController:
         self._cancel_pump_automation()
         self.state.pump.confirmation_error = ""
         self.cancel_recipe()
-        return self._call(self.client.stop)
+        self._send_stop()
+        return self.state
+
+    def _send_stop(self, *, allow_cancelled_recipe: bool = False) -> None:
+        """Send STOP; without a reply, send it again once the ESP32 answers."""
+        self._stop_pending = True
+        if self._call_message(
+            self.client.stop, allow_cancelled_recipe=allow_cancelled_recipe
+        ) is not None:
+            self._stop_pending = False
+            return
+        self.state.last_message = "STOP pending: sent when the ESP32 link is back"
+        self.logs.append(self.state.last_message)
 
     def start_recipe(self, recipe: RecipeDefinition) -> None:
         if not self._is_v2 or not self.activation_allowed:
@@ -356,9 +399,11 @@ class AppController:
 
     def clear_error(self) -> AppState:
         self._acknowledge_alarms()
-        self._call(self.client.clear_error)
+        message = self._call_message(self.client.clear_error)
         if self.state.connected:
             self._call(self.client.status)
+        elif self.state.session_refused and message is not None and message.ok:
+            self.request_reconnect()
         return self.state
 
     @property
@@ -370,7 +415,7 @@ class AppController:
         return min(THERMAL_TEST_MAX_TARGET_C, reported)
 
     def set_target_from_ui(self, temp_c: float) -> AppState:
-        self.state.target_c = max(0.0, min(self.max_target_c, float(temp_c)))
+        self.state.target_c = max(MIN_TARGET_C, min(self.max_target_c, float(temp_c)))
         if not self._activation_allowed():
             return self._reject_activation()
         return self._call(lambda: self.client.set_target(self.state.target_c))
@@ -1101,7 +1146,7 @@ class AppController:
 
     def _send_recipe_global_stop(self) -> None:
         self._cancel_pump_automation()
-        self._call_message(self.client.stop, allow_cancelled_recipe=True)
+        self._send_stop(allow_cancelled_recipe=True)
 
     def _call(self, action: Callable[[], ParsedMessage]) -> AppState:
         self._call_message(action)
@@ -1111,8 +1156,8 @@ class AppController:
         self, action: Callable[[], ParsedMessage], *, allow_cancelled_recipe: bool = False
     ) -> ParsedMessage | None:
         if self._auto_reconnect_thread is not None:
-            # The reconnect thread holds the port for seconds. Without a session the
-            # ESP32 has already stopped its outputs, so do not freeze the GUI waiting.
+            # The reconnect thread holds the port for seconds. It starts after the ESP32
+            # has stopped its outputs, so do not freeze the GUI; STOP stays pending.
             self.state.last_message = "ESP32 reconnect in progress"
             self.logs.append(self.state.last_message)
             return None
@@ -1126,6 +1171,7 @@ class AppController:
                 self._sync_session_state()
         except Esp32ClientError as exc:
             self._mark_connection_lost(str(exc))
+            self._show_failure_cause(exc)
             return None
         except Exception as exc:
             LOGGER.exception("Unexpected error during ESP32 command")
@@ -1163,6 +1209,7 @@ class AppController:
         if self._link_lost_at is None or self._link_restored_at is not None:
             self._link_lost_at = datetime.now().astimezone()
             self._link_restored_at = None
+            self._outputs_stopped_at = time.monotonic() + self.OUTPUTS_STOPPED_S
         if (
             self._is_v2
             and callable(getattr(self.client, "reconnect_session", None))
@@ -1176,7 +1223,8 @@ class AppController:
             self.state.comm_state = "LOST"
             self.state.session_active = False
         self.state.last_message = message
-        self.state.last_error = "ESP32 not connected"
+        if not self.state.session_refused:
+            self.state.last_error = "ESP32 not connected"
         self.logs.append(message)
 
     def _add_trend_sample(self, temp_c: float) -> None:

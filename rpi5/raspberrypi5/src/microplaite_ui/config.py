@@ -36,6 +36,8 @@ LINUX_USB_SERIAL_GLOBS = (
     "/dev/ttyUSB*",
 )
 DEFAULT_TARGET_C = 41.0
+# Same as SAFETY_MIN_TARGET_TEMP_C in the ESP32 firmware, which refuses a lower setpoint.
+MIN_TARGET_C = 20.0
 THERMAL_TEST_MAX_TARGET_C = 60.0
 DEFAULT_PID_KP = 8.0
 DEFAULT_PID_KI = 0.03

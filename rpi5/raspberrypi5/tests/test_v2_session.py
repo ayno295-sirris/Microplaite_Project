@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.esp32 import v2_session, v2_ui_client
@@ -13,6 +14,7 @@ from microplaite_ui.esp32.v2_client import V2Client, V2TimeoutError
 from microplaite_ui.esp32.v2_session import SessionState, V2Session
 from microplaite_ui.esp32.v2_transport import V2TransportError
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
+from microplaite_ui.ui.main_window import MainWindow
 
 
 class SessionTransport:
@@ -31,6 +33,8 @@ class SessionTransport:
         self.dropped: list[str] = []
         self.synced = False
         self.session_dropped = False
+        self.fault: str | None = None  # Latched fault: SYNC is refused with SYSTEM_FAULT.
+        self.clear_refusal: str | None = None
         # Seconds a reply blocks regardless of the read timeout (a stuck driver call).
         self.stuck_s: dict[str, float] = {}
         self.stuck = threading.Event()
@@ -85,14 +89,20 @@ class SessionTransport:
                 return _response(request["id"], command, version=3)
             if self.heartbeat_failure == "no_session":
                 return _error_response(request["id"], command, "NO_SESSION")
+        if command == "CLEAR_ERROR":
+            if self.clear_refusal is not None:
+                return _error_response(request["id"], command, self.clear_refusal)
+            self.fault = None
         if command == "SYNC":
+            if self.fault is not None:
+                return _error_response(request["id"], command, "SYSTEM_FAULT")
             self.synced = True
         if command == "STATUS":
             if self.drop_status:
                 self.status_dropped.set()
                 return None
             active = self.synced and not self.session_dropped
-            return _status_response(request["id"], active=active)
+            return _status_response(request["id"], active=active, fault=self.fault)
         return _response(request["id"], command)
 
 
@@ -106,7 +116,9 @@ def _error_response(request_id: int, command: str, error: str) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode() + b"\n"
 
 
-def _status_response(request_id: int, *, active: bool = False) -> bytes:
+def _status_response(
+    request_id: int, *, active: bool = False, fault: str | None = None
+) -> bytes:
     payload = {
         "v": 2,
         "id": request_id,
@@ -120,7 +132,11 @@ def _status_response(request_id: int, *, active: bool = False) -> bytes:
         "max_target_c": 60,
         "warning_temp_c": 60,
         "emergency_cutoff_c": 62,
+        "last_error": fault or "NONE",
+        "error_latched": fault is not None,
     }
+    if fault is not None:
+        payload.update(system_state="FAULT", safety="ERROR")
     return json.dumps(payload, separators=(",", ":")).encode() + b"\n"
 
 
@@ -716,3 +732,128 @@ def test_reconnect_while_ready_restarts_on_a_fresh_port() -> None:
         assert (transport.close_count, transport.open_count) == (1, 2)
     finally:
         client.close()
+
+
+def _faulted_window() -> tuple[SessionTransport, AppController, MainWindow]:
+    """The GUI starts while the ESP32 holds a latched fault and no session."""
+    transport = SessionTransport()
+    transport.fault = "OVERTEMP"
+    controller = AppController(V2UiClient(V2Session(V2Client(transport, timeout_s=0.05))))
+    controller.OUTPUTS_STOPPED_S = 0.0
+    controller.open_connection()
+    QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+    window._render()
+    return transport, controller, window
+
+
+def _poll_window(window: MainWindow, condition, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        window._poll_serial()
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+def test_fault_without_session_shows_its_cause_and_is_cleared_by_the_operator() -> None:
+    transport, controller, window = _faulted_window()
+    try:
+        assert controller.state.session_state == "LOST"
+        assert window.alarm_title.text() == "ESP32 fault: OVERTEMP"
+        assert window.alarm_bar.objectName() == "alarmBarAlarm"
+        assert window.clear_button.isVisibleTo(window)
+        assert controller.activation_allowed is False
+        # The port answers: closing it would block CLEAR ERROR and the GUI for 5 s.
+        assert (transport.is_open, transport.close_count) == (True, 0)
+
+        window.clear_button.click()
+
+        assert _poll_window(window, lambda: controller.state.session_state == "READY")
+        assert controller.state.connected is True
+        assert "fault" not in window.alarm_title.text()
+        assert transport.commands.count("CLEAR_ERROR") == 1
+        assert not {"HEATER_ENABLE", "PUMP_START"}.intersection(transport.commands)
+    finally:
+        controller.shutdown()
+
+
+def test_fault_without_session_is_never_cleared_automatically() -> None:
+    transport, controller, window = _faulted_window()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    controller._auto_reconnect_at = 0.0
+    try:
+        assert _poll_window(window, lambda: transport.commands.count("SYNC") >= 3)
+        assert "CLEAR_ERROR" not in transport.commands
+        assert window.alarm_title.text() == "ESP32 fault: OVERTEMP"
+    finally:
+        controller.shutdown()
+
+
+def test_refused_clear_error_shows_the_refusal_and_keeps_the_fault() -> None:
+    transport, controller, window = _faulted_window()
+    transport.clear_refusal = "SENSOR_INVALID"
+    try:
+        window.clear_button.click()
+
+        assert window.alarm_title.text() == "ESP32 fault: SENSOR_INVALID"
+        assert window.clear_button.isVisibleTo(window)
+        assert controller.state.session_state == "LOST"
+        assert transport.commands.count("SYNC") == 1
+    finally:
+        controller.shutdown()
+
+
+def test_stop_is_sent_and_keeps_the_fault_shown_without_session() -> None:
+    transport, controller, window = _faulted_window()
+    try:
+        window._stop()
+
+        assert transport.commands.count("STOP") == 1
+        assert window.alarm_title.text() == "ESP32 fault: OVERTEMP"
+    finally:
+        controller.shutdown()
+
+
+def test_link_loss_after_a_fault_shows_the_link_loss() -> None:
+    transport, controller, window = _faulted_window()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0, 60.0)
+    controller._auto_reconnect_at = 0.0
+    transport.drop_replies["PING"] = 1
+    try:
+        assert _poll_window(window, lambda: transport.dropped == ["PING"] and (
+            window.alarm_title.text() == "ESP32 link lost"
+        ))
+        assert not window.clear_button.isVisibleTo(window)
+        assert controller.state.last_error == "ESP32 not connected"
+    finally:
+        controller.shutdown()
+
+
+def test_fault_that_is_not_latched_tells_to_restart_the_esp32() -> None:
+    """Sensor init failed at ESP32 boot: FAULT without a latch, CLEAR ERROR cannot help."""
+    _transport, controller, window = _faulted_window()
+    try:
+        assert "restart the ESP32" not in window.alarm_detail.text()
+        controller.state.error_latched = False
+        window._render()
+        assert "restart the ESP32" in window.alarm_detail.text()
+    finally:
+        controller.shutdown()
+
+
+def test_clear_error_is_disabled_while_a_reconnect_would_drop_it() -> None:
+    transport, controller, window = _faulted_window()
+    transport.reply_delay_s["PING"] = 0.04
+    try:
+        controller.request_reconnect()
+        window._render()
+        assert controller.reconnecting is True
+        assert window.clear_button.isEnabled() is False
+
+        assert _poll_window(window, lambda: not controller.reconnecting)
+        assert window.clear_button.isEnabled() is True
+    finally:
+        controller.shutdown()

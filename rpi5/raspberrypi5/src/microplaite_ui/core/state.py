@@ -115,6 +115,8 @@ class AppState:
     session_state: str = "DISCONNECTED"
     session_active: bool | None = None
     heartbeat_age_ms: int | None = None
+    # No session because the ESP32 refuses it while its fault is latched; the link works.
+    session_refused: bool = False
 
     @property
     def temp_c(self) -> float | None:
@@ -467,7 +469,7 @@ class AppState:
 
 def derive_system_status(state: AppState) -> str:
     if state.session_state == "LOST":
-        return "LOST"
+        return "FAULT" if state.session_refused else "LOST"
     if not state.connected:
         return "DISCONNECTED"
     if state.system_state == "FAULT":
