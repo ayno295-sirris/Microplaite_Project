@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  raspberry:
+    name: Raspberry Pi GUI (ruff, pytest)
+    runs-on: ubuntu-latest
+    # Same Debian release as the bench, with Qt from Debian as on the bench. The PySide6
+    # from PyPI failed the video tests: the Debian one encodes H.264 in software.
+    container: debian:trixie
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rpi5/raspberrypi5
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the bench's Debian packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            python3-venv python3-pyqtgraph python3-serial python3-numpy \
+            python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets \
+            python3-pyside6.qtnetwork python3-pyside6.qtmultimedia \
+            python3-pyside6.qtmultimediawidgets \
+            qt6-base-dev-tools ffmpeg desktop-file-utils
+      # The tests expect the .venv here.
+      - name: Install the project
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/pip install --no-deps -e .
+          .venv/bin/pip install pytest==9.1.1 ruff==0.16.2
+      # Only real errors (syntax, undefined names): the code has older style warnings.
+      - name: Ruff
+        run: .venv/bin/ruff check --select E9,F63,F7,F82 .
+      - name: Pytest
+        run: .venv/bin/python -m pytest -q -rs
+
+  firmware:
+    name: ESP32 firmware (source checks, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: firmware/Microplaite_ESP32
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Boot safety source checks
+        run: python test/test_boot_contract.py
+      - uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: platformio-espressif32-7.0.1-${{ hashFiles('firmware/Microplaite_ESP32/platformio.ini') }}
+      # Same PlatformIO and ESP32 platform versions as the Raspberry Pi that flashes the bench.
+      - name: Build (no upload)
+        run: |
+          pip install platformio==6.1.19
+          pio pkg install --global --platform espressif32@7.0.1
+          pio run
