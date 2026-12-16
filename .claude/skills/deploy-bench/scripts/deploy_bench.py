@@ -22,7 +22,8 @@ SERVICE = "microplaite-control.service"
 LOG_DIR = HOME / "MicroplaiteData" / "logs"
 APP_LOG = LOG_DIR / "microplaite.log"
 HISTORY = LOG_DIR / "deployments.log"
-DATA_ROOTS = ("media/*/*/Microplaite", "mnt/*/Microplaite")
+# Every place where services/storage.py can find a USB key.
+DATA_ROOTS = ("media/*/Microplaite", "media/*/*/Microplaite", "mnt/*/Microplaite", "run/media/*/*/Microplaite")
 FRESH_S = 15
 READY_TIMEOUT_S = 40
 STABLE_S = 10  # Longer than a crash loop needs to show up (RestartSec=10).
@@ -94,6 +95,16 @@ def run_blockers() -> tuple[list[str], list[str]]:
     return blockers, unsure
 
 
+def esp32_ready(offset: int) -> bool:
+    """True when the GUI started after this log offset has a live ESP32 session."""
+    if not APP_LOG.exists():
+        return False
+    with APP_LOG.open("rb") as file:
+        file.seek(offset if APP_LOG.stat().st_size >= offset else 0)  # The log may have rotated.
+        text = file.read().decode(errors="replace").rpartition("Starting Microplaite Control")[2]
+    return text.rfind("V2 session READY") > text.rfind("V2 session LOST")
+
+
 def restart_and_verify() -> str:
     """Restart the GUI; return an empty string when it is healthy, else the problem."""
     offset = APP_LOG.stat().st_size if APP_LOG.exists() else 0
@@ -102,20 +113,15 @@ def restart_and_verify() -> str:
         return f"restart failed: {result.stderr.strip()}"
     pid = service("MainPID")
     deadline = time.monotonic() + READY_TIMEOUT_S
-    while True:
-        if APP_LOG.exists():
-            size = APP_LOG.stat().st_size
-            with APP_LOG.open("rb") as file:
-                file.seek(offset if size >= offset else 0)  # The log may have rotated.
-                text = file.read().decode(errors="replace")
-            if "V2 session READY" in text.rpartition("Starting Microplaite Control")[2]:
-                break
+    while not esp32_ready(offset):
         if time.monotonic() > deadline:
             return f"no 'V2 session READY' in {APP_LOG} within {READY_TIMEOUT_S} s (GUI or ESP32 link)"
         time.sleep(1)
     time.sleep(STABLE_S)
     if service("ActiveState") != "active" or service("MainPID") != pid:
         return "the GUI stopped or restarted right after the launch"
+    if not esp32_ready(offset):
+        return "the ESP32 session was lost right after the launch"
     return ""
 
 

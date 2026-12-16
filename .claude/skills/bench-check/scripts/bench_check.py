@@ -18,8 +18,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 HOME = Path.home()
-CSV_DIRS = ("/media/*/*/Microplaite/logs", "/mnt/*/Microplaite/logs")
-TIMELAPSE_DIRS = ("/media/*/*/Microplaite/timelapse", "/mnt/*/Microplaite/timelapse")
+# Every place where services/storage.py can find a USB key.
+USB_ROOTS = ("/media/*", "/media/*/*", "/mnt/*", "/run/media/*/*")
+CSV_DIRS = [root + "/Microplaite/logs" for root in USB_ROOTS]
+TIMELAPSE_DIRS = [root + "/Microplaite/timelapse" for root in USB_ROOTS]
 APP_LOG_DIR = HOME / "MicroplaiteData" / "logs"
 
 GAP_MS = 1000  # STATUS rows normally arrive every ~200 ms.
