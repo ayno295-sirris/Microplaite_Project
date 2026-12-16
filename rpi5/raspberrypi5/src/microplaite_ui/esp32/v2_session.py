@@ -116,16 +116,17 @@ class V2Session:
             self.client.open()
             self.client.ping()
             status = self.client.status()
+            self.last_status = status
             self.client.sync()
         except (V2ClientError, V2TransportError) as exc:
             LOGGER.warning("V2 session open failed: %s", exc)
             self._set_state(SessionState.LOST)
-            if reused_port and self.client.is_open:
+            if reused_port and self.client.is_open and not isinstance(exc, V2Esp32Error):
                 # The kept port may be the fault: the next attempt opens a fresh one.
+                # An ERR reply proves that the port works.
                 self.client.close()
             raise
 
-        self.last_status = status
         self._stop_event.clear()
         thread = threading.Thread(
             target=self._heartbeat_loop,

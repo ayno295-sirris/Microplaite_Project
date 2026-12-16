@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable
 
-from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError
+from microplaite_ui.esp32.client import Esp32Client, Esp32ClientError, Esp32FaultError
 from microplaite_ui.esp32.parser import ParsedMessage
 from microplaite_ui.esp32.v2_client import (
     V2ClientError,
@@ -90,7 +90,19 @@ class V2UiClient(Esp32Client):
             self._poll_message = None
             self._poll_error = None
             self._delivered_uptime_ms = None
-        return self._run(lambda: self._delivered(self._status_message(self.session.open())))
+
+        def open_session() -> ParsedMessage:
+            try:
+                status = self.session.open()
+            except V2Esp32Error as exc:
+                if exc.error != "SYSTEM_FAULT":
+                    raise
+                # SYNC refused: the STATUS read just before it holds the real cause.
+                status = self._status_message(self.session.last_status)
+                raise Esp32FaultError(exc.error, status) from exc
+            return self._delivered(self._status_message(status))
+
+        return self._run(open_session)
 
     def reconnect_session(self) -> ParsedMessage:
         def reconnect() -> ParsedMessage:

@@ -50,6 +50,15 @@ def test_preferences_use_default_for_unusable_temperature_target(tmp_path, value
     assert PreferencesStore(path).load().target_c == 41.0
 
 
+@pytest.mark.parametrize("saved", [0, 19.99])
+def test_saved_target_below_the_esp32_minimum_is_raised_to_it(tmp_path, saved) -> None:
+    """Not to the 41 °C default: an old low setpoint must never become a hot one."""
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"target_c": saved}), encoding="utf-8")
+
+    assert PreferencesStore(path).load().target_c == 20.0
+
+
 def test_preferences_store_validates_bad_values(tmp_path) -> None:
     path = tmp_path / "settings.json"
     path.write_text(

@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from microplaite_ui.config import THERMAL_TEST_MAX_TARGET_C
+from microplaite_ui.config import MIN_TARGET_C, THERMAL_TEST_MAX_TARGET_C
 from microplaite_ui.core.controller import AppController
 from microplaite_ui.core.state import normalize_pump_target_rpm
 from microplaite_ui.esp32.client import Esp32ClientError
 from microplaite_ui.esp32.fake_client import FakeEsp32Client
 from microplaite_ui.esp32.parser import ParsedMessage
-from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status
+from microplaite_ui.esp32.v2_client import V2Esp32Error, V2Response, V2Status, V2TimeoutError
 from microplaite_ui.esp32.v2_session import SessionState
 from microplaite_ui.esp32.v2_ui_client import V2UiClient
 from microplaite_ui.main import create_v2_ui_client
@@ -1316,6 +1316,35 @@ def test_setpoint_falls_back_to_config_limit_without_esp32_profile() -> None:
     assert controller.state.target_c == THERMAL_TEST_MAX_TARGET_C
 
 
+def test_setpoint_never_goes_below_the_esp32_minimum() -> None:
+    controller, client, _session = _ready_controller()
+    client.calls.clear()
+
+    controller.set_target_from_ui(5.0)
+
+    assert MIN_TARGET_C == 20.0
+    assert controller.state.target_c == 20.0
+    assert client.calls == [("heater_set_target", 20.0)]
+
+    QApplication.instance() or QApplication([])
+    window = MainWindow(controller)
+    window.timer.stop()
+    controller.state.mode = "IDLE"
+    window._manual_target_c = 20.5
+    window._nudge_target(-1.0)
+
+    assert window._manual_target_c == 20.0
+
+
+def test_minimum_setpoint_matches_the_esp32_firmware() -> None:
+    header = (
+        Path(__file__).resolve().parents[3]
+        / "firmware/Microplaite_ESP32/include/configSafety.h"
+    ).read_text(encoding="utf-8")
+
+    assert f"SAFETY_MIN_TARGET_TEMP_C = {MIN_TARGET_C}f;" in header
+
+
 def test_v2_status_maps_all_ui_state_fields() -> None:
     client = RecordingV2Client()
     client.status_value = _status(
@@ -2057,6 +2086,7 @@ def test_clean_previous_run_starts_without_alarm_or_logging(tmp_path) -> None:
 
 def test_reconnect_button_reopens_session_without_resuming_outputs() -> None:
     controller, client, session = _ready_controller()
+    controller.OUTPUTS_STOPPED_S = 0.0
     session.state = SessionState.LOST
     controller.poll_serial()
     controller.state.mode = "PID"
@@ -2125,25 +2155,93 @@ class BlockingSession(RecordingSession):
         return super().open()
 
 
-def test_operator_reconnect_runs_in_background_and_refuses_commands_meanwhile() -> None:
+def test_operator_reconnect_runs_in_background_and_sends_stop_when_it_ends() -> None:
     client = RecordingV2Client()
     session = BlockingSession(client)
     controller = AppController(V2UiClient(session))
+    controller.OUTPUTS_STOPPED_S = 0.0
     controller.open_connection()
     session.state = SessionState.LOST
     controller.poll_serial()
 
     started = time.monotonic()
     controller.request_reconnect()
+    controller.poll_serial()
     assert session.opening.wait(2)
     client.calls.clear()
     controller.stop()
 
     assert time.monotonic() - started < 0.5
-    assert controller.state.last_message == "ESP32 reconnect in progress"
+    assert controller.state.last_message == "STOP pending: sent when the ESP32 link is back"
     assert client.calls == []
     session.release.set()
     assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+    assert client.calls[0] == ("stop",)
+    controller.poll_serial()
+    assert client.calls.count(("stop",)) == 1
+
+
+def test_stop_without_reply_is_sent_again_after_the_link_is_back() -> None:
+    controller, client, _session = _ready_controller()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0,)
+    original_stop = client.stop
+    client.stop = lambda: (_ for _ in ()).throw(V2TimeoutError("no reply"))
+
+    controller.stop()
+
+    assert controller.state.session_state == "LOST"
+    client.stop = original_stop
+    client.calls.clear()
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+    assert client.calls.count(("stop",)) == 1
+
+
+def test_manual_reconnect_waits_until_the_esp32_has_stopped_its_outputs() -> None:
+    """A SYNC less than 3 s after the last HEARTBEAT would keep heater and pump on."""
+    assert AppController.OUTPUTS_STOPPED_S > 3.0
+    controller, _client, session = _ready_controller()
+    controller.OUTPUTS_STOPPED_S = 0.3
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    lost_at = time.monotonic()
+
+    controller.request_reconnect()
+
+    assert "next reconnect in" in controller.link_alarm
+    while time.monotonic() - lost_at < 0.2:
+        controller.poll_serial()
+        assert session.open_calls == 1
+        time.sleep(0.01)
+    assert _poll_until(controller, lambda: controller.state.session_state == "READY")
+    assert session.open_calls == 2
+
+
+def test_link_lost_again_during_the_reconnect_is_not_shown_as_restored() -> None:
+    controller, _client, session = _ready_controller()
+    controller.AUTO_RECONNECT_DELAYS_S = (0.0, 60.0)
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    controller.poll_serial()
+    controller._auto_reconnect_thread.join(1.0)
+    session.state = SessionState.LOST  # Lost again before the GUI applies the result.
+
+    controller.poll_serial()
+
+    assert controller.state.session_state == "LOST"
+    assert "restored" not in controller.link_alarm
+    assert "next reconnect in" in controller.link_alarm
+
+
+def test_stop_is_sent_at_once_while_the_manual_reconnect_waits() -> None:
+    controller, client, session = _ready_controller()
+    session.state = SessionState.LOST
+    controller.poll_serial()
+    controller.request_reconnect()
+    client.calls.clear()
+
+    controller.stop()
+
+    assert client.calls == [("stop",)]
 
 
 def test_late_gui_tick_is_logged(caplog) -> None:

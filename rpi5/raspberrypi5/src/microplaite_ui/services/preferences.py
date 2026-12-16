@@ -12,6 +12,7 @@ from typing import Any
 from microplaite_ui.config import (
     APP_NAME,
     DEFAULT_TARGET_C,
+    MIN_TARGET_C,
     THERMAL_TEST_MAX_TARGET_C,
 )
 from microplaite_ui.core.state import normalize_pump_target_rpm
@@ -75,7 +76,7 @@ def _validated(raw: dict[str, Any]) -> UserPreferences:
     prefs = UserPreferences(**values)
     prefs.target_c = _clamp_float(
         prefs.target_c,
-        0.0,
+        MIN_TARGET_C,
         THERMAL_TEST_MAX_TARGET_C,
         DEFAULT_TARGET_C,
         2,
