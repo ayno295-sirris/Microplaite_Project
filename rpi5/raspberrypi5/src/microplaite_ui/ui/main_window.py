@@ -2748,6 +2748,9 @@ class MainWindow(QMainWindow):
             level = "Alarm"
             title = f"ESP32 {status.lower()}: {_error_text(state.last_error)}"
             detail = "Check the bench, then press CLEAR ERROR."
+            if state.last_error == "SENSOR_INVALID":
+                # A MAX31856 that reset is only configured again when the ESP32 boots.
+                detail += " If the error stays, restart the ESP32."
         elif alarms:
             level = "Warning"
             title, _, detail = alarms[0].partition(": ")

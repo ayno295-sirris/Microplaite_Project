@@ -301,6 +301,8 @@ class V2UiClient(Esp32Client):
         }
         fields["pump_bidirectional_supported"] = status.pump_bidirectional_supported
         fields["pump_direction"] = status.pump_direction
+        # None = invalid reading: it must replace the last good temperature.
+        fields["temp_c"] = status.temp_c
         if status.emergency_cutoff_c is not None:
             fields["safety_limit"] = status.emergency_cutoff_c
         fields["session_state"] = self.session_state
