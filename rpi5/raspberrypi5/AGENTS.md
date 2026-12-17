@@ -36,6 +36,6 @@
 - Avoid unnecessary dependencies.
 - Do not use Streamlit.
 - Do not use Flask.
-- Do not add a web server.
+- Do not add a web server. Only exception: the read-only camera page (`services/web_view.py`).
 - Do not add a database.
 - Do not add Teleplot for now.

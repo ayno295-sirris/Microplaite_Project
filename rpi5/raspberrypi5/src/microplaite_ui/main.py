@@ -22,6 +22,7 @@ from microplaite_ui.esp32.v2_ui_client import V2UiClient
 from microplaite_ui.services.heartbeat import PING_PERIOD_S, Heartbeat
 from microplaite_ui.services.phone_alerts import PhoneAlerts
 from microplaite_ui.services.run_marker import RunMarker
+from microplaite_ui.services.web_view import WebView
 from microplaite_ui.ui.main_window import MainWindow
 from microplaite_ui.ui.screen_sleep import ScreenSleep
 
@@ -154,7 +155,11 @@ def run_gui(
         window.showFullScreen()
     else:
         window.show()
-    return app.exec()
+    web_view = WebView.start(window.web_image)
+    exit_code = app.exec()
+    if web_view is not None:
+        web_view.shutdown()
+    return exit_code
 
 
 def main() -> None:

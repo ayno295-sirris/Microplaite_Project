@@ -28,6 +28,8 @@ class _FakeApplication:
 
 
 class _FakeWindow:
+    web_image = None
+
     def __init__(self, controller: object, **kwargs: object) -> None:
         self.controller = controller
         self.screen_sleep = kwargs.get("screen_sleep")
@@ -61,6 +63,7 @@ def launch_fakes(monkeypatch: pytest.MonkeyPatch) -> tuple[list[_FakeWindow], ob
     )
     monkeypatch.setattr(app_main, "ScreenSleep", lambda: "screen-sleep")
     monkeypatch.setattr(app_main.PhoneAlerts, "from_file", classmethod(lambda cls: None))
+    monkeypatch.setattr(app_main.WebView, "start", classmethod(lambda cls, get_image: None))
     return windows, controller
 
 

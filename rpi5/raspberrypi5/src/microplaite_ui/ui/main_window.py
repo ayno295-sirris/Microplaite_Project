@@ -306,6 +306,7 @@ class MainWindow(QMainWindow):
         self._camera_process.video_stopped.connect(self._video_stopped)
         self._camera_mode = "idle"
         self._camera_image = QImage()
+        self._camera_image_at = ""
         self._camera_preview_key = None
         self._camera_notice = ""
         self._live_light_started = False
@@ -1849,6 +1850,7 @@ class MainWindow(QMainWindow):
         if self._camera_mode == "live":
             with self._camera_image_lock:
                 self._camera_image = image
+                self._camera_image_at = f"{datetime.now():%H:%M:%S}"
             self._refresh_camera_previews()
 
     def _camera_status_changed(self, state: str, detail: str) -> None:
@@ -2033,6 +2035,18 @@ class MainWindow(QMainWindow):
             if self._camera_mode == "live":
                 return QImage()
             return QImage(self._last_picture_image)
+
+    def web_image(self) -> tuple[str, QImage]:
+        """Live frame, else the last photo. Called from the web view threads."""
+        with self._camera_image_lock:
+            if self._camera_mode == "live":
+                return f"Live - {self._camera_image_at}", QImage(self._camera_image)
+            image, path = QImage(self._last_picture_image), self._last_picture_path
+        try:
+            taken = f"{datetime.fromtimestamp(Path(path).stat().st_mtime):%Y-%m-%d %H:%M:%S}"
+        except OSError:
+            taken = "time unknown"
+        return f"Last photo - {taken}", image
 
     def _save_camera_image(self, destination: Path) -> Path:
         image = self._camera_process.capture(destination)
