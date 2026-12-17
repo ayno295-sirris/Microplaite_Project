@@ -165,6 +165,12 @@ Restart or stop the running GUI with
 
 Run `python scripts/install_autostart.py` again to re-enable it.
 
+## Camera on a phone or PC
+
+`http://<raspberry-address>:8080` shows the live video, or the last photo when
+the live view is not running. The page is read-only and has no password: anyone
+on the same network can see the image. Never expose this port to the Internet.
+
 ## UART
 
 - Windows port: `COM10`
